@@ -117,7 +117,9 @@ export default class Workspace extends Extension {
         case 'move': this._window(q.id).move_frame(true, Math.round(q.x/s), Math.round(q.y/s)); break;
         case 'resize': {
             const w=this._window(q.id), r=w.get_frame_rect();
-            if (Config.PACKAGE_VERSION.split('.')[0] === '46')
+            // Older Shell versions take the flags argument, newer ones dropped
+            // it; ask the method instead of listing versions.
+            if (w.unmaximize.length > 0)
                 w.unmaximize(Meta.MaximizeFlags.BOTH);
             else
                 w.unmaximize();
