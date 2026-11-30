@@ -15,6 +15,35 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::Path, process::Command, str::FromStr};
 
+/// True when this user may read and write a DRM render node, which is what a
+/// compositor needs to draw with the GPU instead of the software renderer.
+pub(crate) fn render_node_available() -> bool {
+    use std::os::unix::{ffi::OsStrExt, fs::FileTypeExt};
+    std::fs::read_dir("/dev/dri")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let name = entry.file_name();
+            if !name
+                .to_string_lossy()
+                .strip_prefix("renderD")
+                .is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit())
+                })
+            {
+                return false;
+            }
+            if !entry.file_type().is_ok_and(|kind| kind.is_char_device()) {
+                return false;
+            }
+            let Ok(path) = std::ffi::CString::new(entry.path().as_os_str().as_bytes()) else {
+                return false;
+            };
+            unsafe { libc::access(path.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
+        })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSpec {
     #[serde(default)]
