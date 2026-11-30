@@ -196,13 +196,13 @@ impl GnomeSession {
             ("org.gnome.shell", "enabled-extensions", "[]"),
             ("org.gnome.shell", "disabled-extensions", "[]"),
         ];
-        if options.session.version.is_some() {
-            settings.push((
-                "org.gnome.mutter",
-                "experimental-features",
-                "['scale-monitor-framebuffer']",
-            ));
-        }
+        // Mutter needs this switch before it accepts a fractional scale, on a
+        // prepared runtime and on a host session alike.
+        settings.push((
+            "org.gnome.mutter",
+            "experimental-features",
+            "['scale-monitor-framebuffer']",
+        ));
         for (schema, key, value) in settings {
             let mut command = Command::new("timeout");
             configure_process_environment(&mut command, runtime, "", &options.xauthority_path);
