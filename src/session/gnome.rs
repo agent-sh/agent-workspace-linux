@@ -55,7 +55,7 @@ pub(crate) fn blockers_for(version: Option<super::runtime::Version>) -> Vec<Stri
     .into_iter()
     .filter(|name| !command_path_check(name).ok)
     .map(|name| {
-        format!("Install {name} for native GNOME workspaces (GNOME Shell/Mutter 50 or 51).")
+        format!("Install {name} for native GNOME workspaces (GNOME Shell/Mutter 48 or newer).")
     })
     .collect();
     if command_path_check("gnome-shell").ok {
@@ -68,12 +68,16 @@ pub(crate) fn blockers_for(version: Option<super::runtime::Version>) -> Vec<Stri
             .and_then(|v| v.split_whitespace().last().map(str::to_owned))
             .is_some_and(|v| match version {
                 Some(version) => version.matches(&v),
-                None => matches!(v.split('.').next(), Some("50" | "51")),
+                None => v
+                    .split('.')
+                    .next()
+                    .and_then(|major| major.parse::<u32>().ok())
+                    .is_some_and(|major| major >= 48),
             });
         if !compatible {
             blockers.push(match version {
                 Some(version) => format!("Prepared GNOME runtime does not provide requested Shell {version}."),
-                None => "Native GNOME workspaces require GNOME Shell 50 or 51 and matching Mutter libraries.".into(),
+                None => "Native GNOME workspaces require GNOME Shell 48 or newer and matching Mutter libraries.".into(),
             });
         }
     }
@@ -242,7 +246,6 @@ impl GnomeSession {
             // No system autostart or Xwayland-session.d hooks: those run
             // helpers such as ibus-x11 by absolute path outside launch policy.
             .env("XDG_CONFIG_DIRS", runtime.join("session-xdg"))
-            .env("LIBGL_ALWAYS_SOFTWARE", "1")
             .env_remove("WAYLAND_DISPLAY")
             .args([
                 "--headless",
@@ -253,6 +256,11 @@ impl GnomeSession {
                 "--virtual-monitor",
             ])
             .arg(format!("{}x{}", options.width, options.height));
+        // Without a render node the compositor still has to draw, and the
+        // software renderer is the only thing left.
+        if !crate::session::render_node_available() {
+            command.env("LIBGL_ALWAYS_SOFTWARE", "1");
+        }
         prepare_child(&mut command);
         command.stdout(Stdio::from(fs::File::create(runtime.join("gnome.log"))?));
         command.stderr(Stdio::from(
