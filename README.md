@@ -70,6 +70,7 @@ cargo install --git https://github.com/agent-sh/agent-workspace-linux
 ```
 
 Prebuilt `x86_64` and `aarch64` binaries with `.sha256` sidecars are on [GitHub Releases](https://github.com/agent-sh/agent-workspace-linux/releases/latest). Verify with `sha256sum -c`, `chmod +x`, and put the binary on your `PATH`.
+Starting with v0.6.5, both binaries are built on Ubuntu 24.04 (glibc 2.39) and tested on Debian 13.
 
 **3. Register the MCP server.** For hosts that read `.mcp.json`:
 
