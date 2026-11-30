@@ -19,9 +19,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # x86_64 native build on a standard Linux runner.
+          # Keep both release architectures on Ubuntu 24.04 for its glibc 2.39 ABI.
           - target: x86_64-unknown-linux-gnu
-            runs-on: ubuntu-latest
+            runs-on: ubuntu-24.04
           # aarch64 native build on GitHub's free ARM64 runner (public repos).
           # Using a native runner avoids cross-compiling gpui's X11/Wayland/
           # xkbcommon-x11 system deps with a foreign-arch sysroot, which is
@@ -84,6 +84,18 @@ jobs:
 
       - name: Build release binary
         run: cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Run release binary on Debian 13
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          docker run --rm \
+            --volume "$PWD/target/$TARGET/release/agent-workspace-linux:/usr/local/bin/agent-workspace-linux:ro" \
+            debian:13-slim sh -ec '
+              apt-get update -qq
+              apt-get install -y --no-install-recommends libxkbcommon-x11-0
+              agent-workspace-linux --version
+            '
 
       # The npm wrapper expects assets named agent-workspace-linux-<target>.
       # cargo places the binary at target/<target>/release/agent-workspace-linux,
