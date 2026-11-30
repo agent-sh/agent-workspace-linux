@@ -119,8 +119,9 @@ names with `--session NAME --scale 1.5`. Explicit MCP input overrides the
 profile session; omitting both keeps the pinned X11 default.
 KWin needs version 6.6 or newer, kwin-common, kscreen-doctor, wl-clipboard,
 and an accessible DRM render node. It runs directly, without a parent Xvfb, and
-is not a full Plasma shell. GNOME runs GNOME Shell 50 or 51 with a private
-headless output and software rendering; Mutter accepts only scales the chosen
+is not a full Plasma shell. GNOME runs GNOME Shell 48 or newer with a private
+headless output, on a DRM render node when this user can open one and otherwise
+with software rendering; Mutter accepts only scales the chosen
 output mode supports. Hyprland uses a private KWin renderer and supports
 fractional output scales; see [the Hyprland backend guide](../../docs/hyprland.md).
 COSMIC runs `cosmic-comp` under a software-only private Weston parent; see

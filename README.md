@@ -146,7 +146,7 @@ The selected runtime supplies system programs and libraries. Your home directory
 | **X11** (default) | `x11` | Xvfb + Openbox | 1 | none |
 | **i3** | `i3` | Xvfb + i3 | 1 | none |
 | **KWin** | `kwin` | KWin 6.6+ virtual Wayland compositor | fractional | render node |
-| **GNOME** | `gnome` | GNOME 46 in a prepared runtime, or host Shell 50/51 + Mutter | fractional | none |
+| **GNOME** | `gnome` | GNOME 46 in a prepared runtime, or host Shell 48+ with Mutter | fractional | render node, otherwise software |
 | **Hyprland** | `hyprland` | Hyprland 0.53 on a private KWin renderer | fractional | render node |
 | **COSMIC** | `cosmic` | `cosmic-comp` under a headless Weston parent | fractional | none |
 
@@ -212,7 +212,7 @@ KWin runs as a native Wayland virtual compositor, with no Xvfb underneath. Each 
 
 <br>
 
-GNOME Shell and Mutter run with a private headless output and software rendering, with no GPU or parent compositor.
+GNOME Shell and Mutter run with a private headless output, or a prepared runtime, and take a DRM render node when this user can open one; without it they fall back to software rendering. No parent compositor or host display is involved.
 
 ```bash
 agent-workspace-linux workspace start --ack-hidden-workspace \

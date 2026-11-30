@@ -14,35 +14,11 @@ use std::{
 pub(crate) const WAYLAND_SOCKET: &str = "workspace-wayland";
 
 pub(crate) fn blockers() -> Vec<String> {
-    use std::os::unix::{ffi::OsStrExt, fs::FileTypeExt};
     let mut blockers: Vec<String> = ["kwin_wayland", "Xwayland", "dbus-daemon", "wl-copy", "wl-paste", "kbuildsycoca6", "kscreen-doctor", "timeout"]
         .into_iter().filter(|name| !command_path_check(name).ok)
         .map(|name| format!("Install {name} for native KWin Wayland workspaces (KWin 6.6 or newer, including kwin-common)."))
         .collect();
-    let render_node = fs::read_dir("/dev/dri")
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|entry| {
-            let name = entry.file_name();
-            if !name
-                .to_string_lossy()
-                .strip_prefix("renderD")
-                .is_some_and(|suffix| {
-                    !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_digit())
-                })
-            {
-                return false;
-            }
-            if !entry.file_type().is_ok_and(|kind| kind.is_char_device()) {
-                return false;
-            }
-            let Ok(path) = std::ffi::CString::new(entry.path().as_os_str().as_bytes()) else {
-                return false;
-            };
-            unsafe { libc::access(path.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
-        });
-    if !render_node {
+    if !crate::session::render_node_available() {
         blockers.push("Native KWin capture requires access to a DRM render node (/dev/dri/renderD*); no host display or input devices are needed.".to_owned());
     }
     blockers
@@ -177,7 +153,6 @@ impl KwinSession {
                 "kwin_core.debug=true;KWIN_UTILS.debug=true",
             )
             .env("QT_QUICK_BACKEND", "software")
-            .env("LIBGL_ALWAYS_SOFTWARE", "1")
             .env("HOME", runtime.join("session-home"))
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
@@ -196,6 +171,11 @@ impl KwinSession {
                 "--xwayland",
             ])
             .arg(&helper);
+        // KWin needs a render node to exist, but if this user cannot open one it
+        // still has to draw something.
+        if !crate::session::render_node_available() {
+            command.env("LIBGL_ALWAYS_SOFTWARE", "1");
+        }
         prepare_child(&mut command);
         command.stdout(Stdio::from(fs::File::create(runtime.join("kwin.log"))?));
         command.stderr(Stdio::from(
