@@ -3355,8 +3355,26 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
         let stream = match listener.accept() {
             Ok((stream, _addr)) => stream,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                // A launched app can exit after the last client left, so its
+                // cached flag has to be refreshed here; nothing else runs it.
+                if let Err(error) = refresh_apps(&mut state) {
+                    eprintln!("workspace app status refresh failed: {error:#}");
+                }
                 let has_running_apps = state.apps.iter().any(|app| app.info.running);
-                match (has_running_apps, empty_since_unix) {
+                // A managed terminal outlives the window that opened it, and
+                // its job would be killed with the workspace.
+                let has_live_terminals = match terminal_cleanup::cleanup(
+                    &state.status.runtime_dir,
+                    &state.status.id,
+                    &state.status.session_id,
+                    &state.status.apps,
+                    true,
+                ) {
+                    Ok(actions) => !actions.is_empty(),
+                    // Terminal liveness that cannot be checked is not empty.
+                    Err(_) => true,
+                };
+                match (has_running_apps || has_live_terminals, empty_since_unix) {
                     // Something runs here: this workspace is in use.
                     (true, _) => empty_since_unix = None,
                     // Everything that ran here has finished: start the clock.
@@ -3375,7 +3393,7 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
                     );
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                wait_for_workspace_request(&listener, std::time::Duration::from_secs(1))?;
                 continue;
             }
             Err(error) => {
@@ -9386,6 +9404,28 @@ fn empty_workspace_timeout_seconds() -> u64 {
 fn empty_workspace_expired(now: u64, empty_since: Option<u64>, timeout_seconds: u64) -> bool {
     timeout_seconds > 0
         && empty_since.is_some_and(|since| now.saturating_sub(since) >= timeout_seconds)
+}
+
+/// Sleep until a client connects or the check interval passes. A plain sleep
+/// would hold every queued request for up to the whole interval, which shows up
+/// as input lag in the viewer.
+fn wait_for_workspace_request(listener: &UnixListener, timeout: std::time::Duration) -> Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let mut fds = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+    // SAFETY: one initialized pollfd, and the listener owns the fd for the call.
+    let ready = unsafe { libc::poll(&mut fds, 1, millis) };
+    if ready < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error).context("failed to wait for a workspace request");
+        }
+    }
+    Ok(())
 }
 
 fn unix_now_millis() -> u128 {

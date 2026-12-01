@@ -530,6 +530,9 @@ pub fn daemon_prefix(options: &DaemonOptions) -> Result<Vec<std::ffi::OsString>>
         "XDG_CACHE_HOME",
         "XDG_DATA_HOME",
         "XDG_STATE_HOME",
+        // The daemon's own settings have to survive `--clearenv`, or a value
+        // the caller relies on (like an empty-workspace timeout of 0) is lost.
+        "AGENT_WORKSPACE_EMPTY_TIMEOUT_SECONDS",
     ] {
         if let Some(value) = env::var_os(name) {
             args.push("--setenv".into());
