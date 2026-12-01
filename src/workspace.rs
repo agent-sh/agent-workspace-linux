@@ -3340,14 +3340,55 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
         state.status.socket_path.display(),
         state.status.display
     );
+    // Accept without blocking so the loop can also notice an abandoned
+    // workspace. An empty one costs a display server and a window manager for
+    // nothing, and no client ever comes back to stop it. Note that clients do
+    // keep polling: a running viewer asks every workspace for its status every
+    // few seconds, so silence is not what makes a workspace abandoned. Having
+    // nothing running is.
+    listener
+        .set_nonblocking(true)
+        .context("failed to make the workspace socket non-blocking")?;
+    let empty_timeout_seconds = empty_workspace_timeout_seconds();
+    let mut empty_since_unix = Some(unix_now());
     loop {
         let stream = match listener.accept() {
             Ok((stream, _addr)) => stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let has_running_apps = state.apps.iter().any(|app| app.info.running);
+                match (has_running_apps, empty_since_unix) {
+                    // Something runs here: this workspace is in use.
+                    (true, _) => empty_since_unix = None,
+                    // Everything that ran here has finished: start the clock.
+                    (false, None) => empty_since_unix = Some(unix_now()),
+                    (false, Some(_)) => {}
+                }
+                if empty_workspace_expired(unix_now(), empty_since_unix, empty_timeout_seconds) {
+                    record_event(
+                        &mut state,
+                        "workspace_empty_timeout",
+                        serde_json::json!({ "timeout_seconds": empty_timeout_seconds }),
+                    )?;
+                    eprintln!(
+                        "workspace {} stayed empty for {empty_timeout_seconds}s; stopping it",
+                        state.status.id
+                    );
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                continue;
+            }
             Err(error) => {
                 eprintln!("workspace IPC accept failed: {error}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
                 continue;
             }
         };
+        // Accepted sockets are blocking on Linux, but say so rather than rely
+        // on that: the request handler reads and writes whole messages.
+        stream
+            .set_nonblocking(false)
+            .context("failed to make an accepted workspace socket blocking")?;
         let should_stop = match handle_stream(stream, &mut state) {
             Ok(should_stop) => should_stop,
             Err(error) => {
@@ -9329,6 +9370,24 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// A started workspace that never runs anything is pure overhead: a display
+/// server, a window manager and a session bus holding memory for nobody. Stop
+/// it after this much quiet time. `0` keeps empty workspaces alive forever.
+const DEFAULT_EMPTY_WORKSPACE_TIMEOUT_SECONDS: u64 = 30 * 60;
+const EMPTY_WORKSPACE_TIMEOUT_ENV: &str = "AGENT_WORKSPACE_EMPTY_TIMEOUT_SECONDS";
+
+fn empty_workspace_timeout_seconds() -> u64 {
+    env::var(EMPTY_WORKSPACE_TIMEOUT_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(DEFAULT_EMPTY_WORKSPACE_TIMEOUT_SECONDS)
+}
+
+fn empty_workspace_expired(now: u64, empty_since: Option<u64>, timeout_seconds: u64) -> bool {
+    timeout_seconds > 0
+        && empty_since.is_some_and(|since| now.saturating_sub(since) >= timeout_seconds)
+}
+
 fn unix_now_millis() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -9339,6 +9398,20 @@ fn unix_now_millis() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_workspace_expires_only_when_quiet_and_app_free() {
+        // Nothing has run for longer than the timeout: stop it.
+        assert!(empty_workspace_expired(1_000, Some(0), 600));
+        // Something is running, so there is no empty clock.
+        assert!(!empty_workspace_expired(1_000, None, 600));
+        // Not empty long enough yet.
+        assert!(!empty_workspace_expired(500, Some(0), 600));
+        // Zero disables the timeout.
+        assert!(!empty_workspace_expired(u64::MAX, Some(0), 0));
+        // A clock that goes backwards must not stop anything.
+        assert!(!empty_workspace_expired(10, Some(1_000), 600));
+    }
 
     // 2026-10-26: a note before the error hid GNOME's scale message.
     #[test]
