@@ -149,8 +149,11 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: "20"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
+
+      - name: Install npm with trusted publishing support
+        run: npm install --global npm@^11.5.1
 
       - name: Stamp wrapper version from the tag
         working-directory: npm
@@ -158,6 +161,12 @@ jobs:
 
       - name: Publish to npm
         working-directory: npm
-        run: npm publish --access public --provenance
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if npm view "@agent-sh/agent-workspace-linux@$version" version >/dev/null 2>&1; then
+            echo "$version is already published"
+          else
+            npm publish --access public --provenance
+          fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
