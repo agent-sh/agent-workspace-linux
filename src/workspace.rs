@@ -9469,10 +9469,14 @@ fn window_counts_as_live(status: &WorkspaceStatus, window: &WorkspaceWindow) -> 
     {
         return false;
     }
-    if status.session.backend == SessionBackend::X11 {
-        // On X11 the window manager's support window is invisible and unnamed,
-        // while a minimised app window keeps its title. Other backends list only
-        // real clients, so a minimised window is counted whatever it is called.
+    if matches!(
+        status.session.backend,
+        SessionBackend::X11 | SessionBackend::I3
+    ) {
+        // Openbox and i3 are X11 window managers that keep support windows of
+        // their own, while a minimised app window keeps its title. The other
+        // backends list only real clients, where a minimised window can have no
+        // title at all.
         window.visible || !window.title.trim().is_empty()
     } else {
         true
