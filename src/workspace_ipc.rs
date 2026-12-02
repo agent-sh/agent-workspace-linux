@@ -12,6 +12,9 @@ use std::{
 };
 
 const IO_CHUNK_BYTES: usize = 8192;
+// Match the desktop backends' local socket timeout. A completed write
+// starts a fresh inactivity interval.
+const REPLY_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Frame {
     stream: UnixStream,
@@ -55,13 +58,13 @@ struct Reply {
     stream: UnixStream,
     bytes: Vec<u8>,
     offset: usize,
-    deadline: Instant,
+    idle_deadline: Instant,
     stop: bool,
 }
 
 impl Reply {
     fn write(&mut self, now: Instant) -> Result<bool> {
-        if now >= self.deadline {
+        if now >= self.idle_deadline {
             bail!("workspace IPC reply delivery timed out");
         }
         // One nonblocking socket write per pass. Backpressure on this stream
@@ -69,7 +72,10 @@ impl Reply {
         let end = self.bytes.len().min(self.offset + IO_CHUNK_BYTES);
         match self.stream.write(&self.bytes[self.offset..end]) {
             Ok(0) => bail!("workspace IPC reply socket closed"),
-            Ok(count) => self.offset += count,
+            Ok(count) => {
+                self.offset += count;
+                self.idle_deadline = now + REPLY_IDLE_TIMEOUT;
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -88,11 +94,10 @@ pub(super) struct RequestListener {
     outgoing: Sender<Reply>,
     wake: UnixStream,
     worker: Option<JoinHandle<()>>,
-    timeout: Duration,
 }
 
 impl RequestListener {
-    pub(super) fn new(listener: UnixListener, timeout: Duration) -> Result<Self> {
+    pub(super) fn new(listener: UnixListener, frame_timeout: Duration) -> Result<Self> {
         listener.set_nonblocking(true)?;
         let (wake, worker_wake) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
@@ -106,7 +111,7 @@ impl RequestListener {
             .name("workspace-ipc".into())
             .spawn(move || {
                 if let Err(error) =
-                    serve_sockets(listener, worker_wake, requests, deliveries, timeout)
+                    serve_sockets(listener, worker_wake, requests, deliveries, frame_timeout)
                 {
                     eprintln!("workspace IPC transport failed: {error:#}");
                 }
@@ -116,7 +121,6 @@ impl RequestListener {
             outgoing,
             wake,
             worker: Some(worker),
-            timeout,
         })
     }
 
@@ -145,7 +149,7 @@ impl RequestListener {
                     stream,
                     bytes,
                     offset: 0,
-                    deadline: Instant::now() + self.timeout,
+                    idle_deadline: Instant::now() + REPLY_IDLE_TIMEOUT,
                     stop,
                 })
                 .map_err(|_| anyhow::anyhow!("workspace IPC transport closed"))?;
@@ -184,17 +188,17 @@ fn serve_sockets(
     mut wake: UnixStream,
     requests: Sender<Request>,
     deliveries: Receiver<Reply>,
-    timeout: Duration,
+    frame_timeout: Duration,
 ) -> Result<()> {
     let mut frames: Vec<Frame> = Vec::new();
     let mut replies: Vec<Reply> = Vec::new();
-    let mut closing = false;
+    let mut shutdown_deadline = None;
     loop {
         let mut signals = [0; 256];
         loop {
             match wake.read(&mut signals) {
                 Ok(0) => {
-                    closing = true;
+                    shutdown_deadline.get_or_insert_with(|| Instant::now() + REPLY_IDLE_TIMEOUT);
                     break;
                 }
                 Ok(_) => continue,
@@ -204,12 +208,17 @@ fn serve_sockets(
             }
         }
         for reply in deliveries.try_iter() {
-            closing |= reply.stop;
+            if reply.stop {
+                shutdown_deadline.get_or_insert_with(|| Instant::now() + REPLY_IDLE_TIMEOUT);
+            }
             replies.push(reply);
         }
-        if closing {
-            // The stop has already taken effect. Give its own acknowledgment
-            // its bounded delivery window; other peers cannot delay shutdown.
+        if let Some(end) = shutdown_deadline {
+            // Stop dispatch immediately. One final I/O budget caps the drain
+            // even if peers continue to make progress after workspace shutdown.
+            if Instant::now() >= end {
+                return Ok(());
+            }
             frames.clear();
         } else {
             match listener.accept() {
@@ -218,7 +227,7 @@ fn serve_sockets(
                     frames.push(Frame {
                         stream,
                         bytes: Vec::new(),
-                        deadline: Instant::now() + timeout,
+                        deadline: Instant::now() + frame_timeout,
                     });
                 }
                 Err(e)
@@ -251,13 +260,13 @@ fn serve_sockets(
             }
         }
         replies.retain_mut(|reply| match reply.write(Instant::now()) {
-            Ok(done) => !done && (!closing || reply.stop),
+            Ok(done) => !done,
             Err(error) => {
                 eprintln!("workspace IPC reply failed: {error:#}");
                 false
             }
         });
-        if closing && replies.is_empty() {
+        if shutdown_deadline.is_some() && replies.is_empty() {
             return Ok(());
         }
         let fd = |fd, events| libc::pollfd {
@@ -266,7 +275,7 @@ fn serve_sockets(
             revents: 0,
         };
         let mut fds = Vec::with_capacity(frames.len() + replies.len() + 2);
-        if !closing {
+        if shutdown_deadline.is_none() {
             fds.push(fd(wake.as_raw_fd(), libc::POLLIN));
             fds.push(fd(listener.as_raw_fd(), libc::POLLIN));
         }
@@ -283,7 +292,8 @@ fn serve_sockets(
         let deadline = frames
             .iter()
             .map(|frame| frame.deadline)
-            .chain(replies.iter().map(|reply| reply.deadline))
+            .chain(replies.iter().map(|reply| reply.idle_deadline))
+            .chain(shutdown_deadline)
             .min();
         let millis = deadline.map_or(-1, |limit| {
             limit
@@ -380,20 +390,49 @@ mod tests {
     }
 
     #[test]
-    fn partial_delivery_keeps_its_original_deadline() {
+    fn write_progress_renews_the_reply_deadline() {
         let (stream, _reader) = UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
         let now = Instant::now();
-        let deadline = now + Duration::from_secs(2);
+        let idle_deadline = now + REPLY_IDLE_TIMEOUT;
         let mut reply = Reply {
             stream,
             bytes: vec![b'a'; IO_CHUNK_BYTES + 1],
             offset: 0,
-            deadline,
+            idle_deadline,
             stop: false,
         };
-        assert!(!reply.write(now).unwrap());
+        let restart = idle_deadline - Duration::from_millis(1);
+        assert!(!reply.write(restart).unwrap());
         assert!(reply.offset > 0);
-        assert!(reply.write(deadline).is_err());
+        assert_eq!(reply.idle_deadline, restart + REPLY_IDLE_TIMEOUT);
+        assert!(reply.write(idle_deadline).unwrap());
+    }
+
+    #[test]
+    fn a_backpressured_write_does_not_renew_the_reply_deadline() {
+        let (stream, _reader) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let now = Instant::now();
+        let idle_deadline = now + REPLY_IDLE_TIMEOUT;
+        let mut reply = Reply {
+            stream,
+            bytes: vec![b'a'; 8 * 1024 * 1024],
+            offset: 0,
+            idle_deadline,
+            stop: false,
+        };
+        loop {
+            let offset = reply.offset;
+            assert!(!reply.write(now).unwrap());
+            if reply.offset == offset {
+                break;
+            }
+        }
+        assert!(!reply
+            .write(idle_deadline - Duration::from_millis(1))
+            .unwrap());
+        assert_eq!(reply.idle_deadline, idle_deadline);
+        assert!(reply.write(idle_deadline).is_err());
     }
 }
