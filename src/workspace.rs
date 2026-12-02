@@ -64,6 +64,10 @@ const ESRCH: i32 = 3;
 const PRIVATE_RUNTIME_DIR_MODE: u32 = 0o700;
 const PRIVATE_SOCKET_MODE: u32 = 0o600;
 const DAEMON_PID_FILE: &str = "daemon.pid";
+/// Session id of the run that owns the runtime directory. Written before the
+/// session starts, so a late cleanup timer from an earlier run can tell the
+/// folder no longer belongs to it.
+const WORKSPACE_RUN_FILE: &str = "run-session";
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
 pub(crate) const MAX_CLIPBOARD_TEXT_BYTES: usize = 64 * 1024;
 const EVENT_LOG_FILE: &str = "events.jsonl";
@@ -3269,6 +3273,13 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
         if !status.success() {
             bail!("versioned workspace daemon exited with {status}");
         }
+        if let Some(seconds) = options.clean_after_seconds {
+            if let Err(error) = spawn_runtime_cleanup(&id, &session_id, seconds) {
+                eprintln!(
+                    "workspace {id} kept its runtime: cleanup could not be scheduled: {error:#}"
+                );
+            }
+        }
         return Ok(());
     }
     if options.session.version.is_some() {
@@ -3445,11 +3456,17 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
     session.shutdown();
     let _ = fs::remove_file(&state.status.socket_path);
     if let Some(seconds) = options.clean_after_seconds {
-        if let Err(error) = spawn_runtime_cleanup(&state.status.id, seconds) {
-            eprintln!(
-                "workspace {} kept its runtime: cleanup could not be scheduled: {error:#}",
-                state.status.id
-            );
+        // Inside a versioned runtime the folder is a bind mount of the prepared
+        // userspace, which only the host supervisor can tear down.
+        if !crate::session::runtime::inside(options.session) {
+            if let Err(error) =
+                spawn_runtime_cleanup(&state.status.id, &state.status.session_id, seconds)
+            {
+                eprintln!(
+                    "workspace {} kept its runtime: cleanup could not be scheduled: {error:#}",
+                    state.status.id
+                );
+            }
         }
     }
     Ok(())
@@ -3458,11 +3475,12 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
 /// The runtime directory outlives a stop so its logs and events stay readable.
 /// A cleanup delay outlives the stop too, so it needs a process of its own: the
 /// daemon is about to exit.
-fn spawn_runtime_cleanup(id: &str, seconds: u64) -> Result<()> {
+fn spawn_runtime_cleanup(id: &str, session_id: &str, seconds: u64) -> Result<()> {
     let mut helper = Command::new(daemon_executable_path()?);
     helper
         .arg(CLEANUP_AFTER_WORKSPACE_COMMAND)
         .arg(id)
+        .arg(session_id)
         .arg(seconds.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -3479,22 +3497,30 @@ fn spawn_runtime_cleanup(id: &str, seconds: u64) -> Result<()> {
 /// started with. Cleanup skips a workspace that is running again, so a restart
 /// before the deadline keeps its fresh runtime.
 pub fn run_runtime_cleanup(args: Vec<String>) -> Result<()> {
-    let [id, seconds] = args.as_slice() else {
-        bail!("{CLEANUP_AFTER_WORKSPACE_COMMAND} expects <id> <seconds>");
+    let [id, session_id, seconds] = args.as_slice() else {
+        bail!("{CLEANUP_AFTER_WORKSPACE_COMMAND} expects <id> <session-id> <seconds>");
     };
     let id = sanitize_workspace_id(id)?;
-    let seconds: u64 = seconds.parse().with_context(|| {
-        format!("{CLEANUP_AFTER_WORKSPACE_COMMAND} seconds must be a whole number")
-    })?;
+    let seconds: u64 = seconds
+        .parse()
+        .context("cleanup delay must be a whole number of seconds")?;
     thread::sleep(Duration::from_secs(seconds));
-    let cleanup = cleanup_stale_workspaces(Some(id), false)?;
-    for entry in &cleanup.removed {
-        eprintln!(
-            "removed runtime for workspace {} {}s after it stopped",
-            entry.id, seconds
-        );
+    let runtime_dir = workspace_dir(&id);
+    if !runtime_belongs_to_run(&runtime_dir, session_id) {
+        return Ok(());
     }
+    remove_stale_runtime(&runtime_dir)
+        .with_context(|| format!("failed to remove {}", runtime_dir.display()))?;
+    eprintln!("removed runtime for workspace {id} {seconds}s after it stopped");
     Ok(())
+}
+
+/// Only the run that asked for cleanup may remove the folder. Every start
+/// records its own run before the session begins, so a timer left by an earlier
+/// run sees a different id and leaves the folder alone.
+fn runtime_belongs_to_run(runtime_dir: &Path, session_id: &str) -> bool {
+    fs::read_to_string(runtime_dir.join(WORKSPACE_RUN_FILE))
+        .is_ok_and(|content| content.trim() == session_id)
 }
 
 fn workspace_start_preview(options: WorkspaceStartOptions) -> Result<WorkspaceStartPreview> {
@@ -3645,6 +3671,11 @@ fn prepare_workspace_start(options: WorkspaceStartOptions) -> Result<WorkspaceSt
         String::new()
     };
     let session_id = new_session_id(&id);
+    fs::write(
+        runtime_dir.join(WORKSPACE_RUN_FILE),
+        format!("{session_id}\n"),
+    )
+    .with_context(|| format!("failed to record the run of {}", runtime_dir.display()))?;
 
     Ok(WorkspaceStartPlan::Start(DaemonOptions {
         id,
@@ -9709,6 +9740,17 @@ mod tests {
         assert_eq!(parse_clean_after_seconds("90").unwrap(), Some(90));
         assert!(parse_clean_after_seconds("-2").is_err());
         assert!(parse_clean_after_seconds("soon").is_err());
+    }
+
+    #[test]
+    fn a_late_timer_leaves_a_restarted_runtime() {
+        let dir =
+            std::env::temp_dir().join(format!("agent-workspace-run-marker-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(WORKSPACE_RUN_FILE), "session-b\n").unwrap();
+        assert!(runtime_belongs_to_run(&dir, "session-b"));
+        assert!(!runtime_belongs_to_run(&dir, "session-a"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     // 2026-10-26: a note before the error hid GNOME's scale message.
