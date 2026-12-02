@@ -34,6 +34,7 @@ const BUTTON_RELEASE: u8 = 5;
 ///   focus-check WINDOW_ID
 ///   primary-once PID   (text on stdin; serves PRIMARY once to PID)
 ///   content-check WINDOW_ID [VISIBLE_WORKSPACE_WINDOW_ID ...]
+///   has-clients WINDOW_MANAGER_PID
 pub fn run(args: &[String]) -> Result<()> {
     let (conn, screen_num) = x11rb::connect(None).context("XTEST: connect to workspace display")?;
     let root = conn.setup().roots[screen_num].root;
@@ -77,20 +78,14 @@ pub fn run(args: &[String]) -> Result<()> {
     };
 
     match args.first().map(String::as_str) {
+        Some("has-clients") if args.len() == 2 => {
+            let manager = args[1].parse().context("invalid window manager PID")?;
+            println!("{}", has_client_windows(&conn, root, manager)?);
+        }
         Some("window-pid") if args.len() == 2 => {
-            use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
             let window: u32 = args[1].parse().context("invalid X11 window id")?;
-            let reply = conn
-                .res_query_client_ids(&[ClientIdSpec {
-                    client: window,
-                    mask: ClientIdMask::LOCAL_CLIENT_PID,
-                }])?
-                .reply()?;
-            let pid = reply
-                .ids
-                .iter()
-                .find_map(|id| id.value.first().copied())
-                .context("XRes did not return a local client PID")?;
+            let pid =
+                window_pid(&conn, window)?.context("XRes did not return a local client PID")?;
             println!("{pid}");
         }
         Some("content-check") if args.len() >= 2 => {
@@ -180,6 +175,57 @@ pub fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn window_pid(conn: &x11rb::rust_connection::RustConnection, window: u32) -> Result<Option<u32>> {
+    use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _};
+    let ids = conn
+        .res_query_client_ids(&[ClientIdSpec {
+            client: window,
+            mask: ClientIdMask::LOCAL_CLIENT_PID,
+        }])?
+        .reply()?
+        .ids;
+    Ok(ids.iter().find_map(|id| id.value.first().copied()))
+}
+
+fn has_client_windows(
+    conn: &x11rb::rust_connection::RustConnection,
+    root: u32,
+    manager: u32,
+) -> Result<bool> {
+    use x11rb::protocol::xproto::{AtomEnum, MapState, WindowClass};
+    let atom = conn.intern_atom(true, b"_NET_CLIENT_LIST")?.reply()?.atom;
+    if atom != 0 {
+        let clients = conn
+            .get_property(false, root, atom, AtomEnum::WINDOW, 0, 1)?
+            .reply()?;
+        if clients.type_ != 0 {
+            anyhow::ensure!(
+                clients.type_ == u32::from(AtomEnum::WINDOW) && clients.format == 32,
+                "invalid X11 client list"
+            );
+            if clients.value_len > 0 {
+                return Ok(true);
+            }
+        }
+    }
+    // A mapped override-redirect client bypasses the WM and has no client-list
+    // entry. Query the root directly, including windows with an empty title.
+    let owner_mask = !conn.setup().resource_id_mask;
+    for window in conn.query_tree(root)?.reply()?.children {
+        if window & owner_mask == root & owner_mask {
+            continue; // X server resources, including its screen saver.
+        }
+        let attributes = conn.get_window_attributes(window)?.reply()?;
+        if attributes.class == WindowClass::INPUT_OUTPUT
+            && attributes.map_state == MapState::VIEWABLE
+            && window_pid(conn, window)? != Some(manager)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Own PRIMARY with text read from stdin and serve it to exactly one
 /// UTF-8 request from a client whose XRes PID is `pid`, then exit. Exiting
 /// drops ownership, so no other client can read the text afterwards.
@@ -193,7 +239,6 @@ fn serve_primary_once(
     use std::io::{Read, Write};
     use x11rb::connection::RequestConnection as _;
     use x11rb::protocol::{
-        res::{ClientIdMask, ClientIdSpec, ConnectionExt as _},
         xproto::{
             AtomEnum, CreateWindowAux, EventMask, PropMode, SelectionNotifyEvent, WindowClass,
             SELECTION_NOTIFY_EVENT,
@@ -263,18 +308,7 @@ fn serve_primary_once(
     }
     println!("owned");
     std::io::stdout().flush()?;
-    let requester_pid = |requestor: u32| -> Option<u32> {
-        conn.res_query_client_ids(&[ClientIdSpec {
-            client: requestor,
-            mask: ClientIdMask::LOCAL_CLIENT_PID,
-        }])
-        .ok()?
-        .reply()
-        .ok()?
-        .ids
-        .iter()
-        .find_map(|id| id.value.first().copied())
-    };
+    let requester_pid = |requestor: u32| window_pid(conn, requestor).ok().flatten();
     let mut refused = Vec::new();
     loop {
         let Some(event) = conn.poll_for_event()? else {

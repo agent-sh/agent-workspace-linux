@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Exercise collection and live work through the workspace CLI on private X11."""
+
+import ctypes
+import json
+import os
+from pathlib import Path
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+from kwin_mcp import Mcp
+
+
+def open_window(unmanaged):
+    x = ctypes.CDLL("libX11.so.6")
+    pointer, window_id = ctypes.c_void_p, ctypes.c_ulong
+    for name, arguments, result in [
+        ("XOpenDisplay", [ctypes.c_char_p], pointer),
+        ("XDefaultRootWindow", [pointer], window_id),
+        ("XCreateSimpleWindow", [pointer, window_id, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+                                 window_id, window_id], window_id),
+        ("XChangeWindowAttributes", [pointer, window_id, ctypes.c_ulong, pointer], ctypes.c_int),
+        ("XMapWindow", [pointer, window_id], ctypes.c_int),
+        ("XSync", [pointer, ctypes.c_int], ctypes.c_int),
+    ]:
+        function = getattr(x, name)
+        function.argtypes, function.restype = arguments, result
+    display = x.XOpenDisplay(None)
+    if not display:
+        raise RuntimeError("cannot open the test display")
+    window = x.XCreateSimpleWindow(display, x.XDefaultRootWindow(display), 4, 4, 80, 50, 0, 0, 0)
+    if unmanaged:
+        # XSetWindowAttributes through override_redirect, followed by unused fields.
+        class Attributes(ctypes.Structure):
+            _fields_ = [
+                ("background_pixmap", window_id), ("background_pixel", window_id),
+                ("border_pixmap", window_id), ("border_pixel", window_id),
+                ("bit_gravity", ctypes.c_int), ("win_gravity", ctypes.c_int),
+                ("backing_store", ctypes.c_int), ("backing_planes", window_id),
+                ("backing_pixel", window_id), ("save_under", ctypes.c_int),
+                ("event_mask", ctypes.c_long), ("do_not_propagate_mask", ctypes.c_long),
+                ("override_redirect", ctypes.c_int), ("colormap", window_id), ("cursor", window_id),
+            ]
+        x.XChangeWindowAttributes(display, window, 1 << 9,
+                                  ctypes.byref(Attributes(override_redirect=1)))
+    x.XMapWindow(display, window)
+    x.XSync(display, False)
+    print(window, flush=True)
+    sys.stdin.read()
+
+
+def smoke(binary, backend):
+    with tempfile.TemporaryDirectory(prefix="awl.") as root:
+        root = Path(root)
+        runtime = root / "r"
+        runtime.mkdir(mode=0o700)
+        environment = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), XDG_CONFIG_HOME=str(root / "cfg"))
+        failures = []
+        clock_library, clock_offset = root / "clock.so", root / "offset"
+
+        def cli(command, name, *args, timeout_seconds=1, check=True):
+            env = dict(environment, AGENT_WORKSPACE_EMPTY_TIMEOUT_SECONDS=str(timeout_seconds))
+            if name.startswith("clock-"):
+                env.update(LD_PRELOAD=str(clock_library), AWL_TEST_REALTIME_OFFSET=str(clock_offset))
+            result = subprocess.run(
+                [binary, "workspace", command, "--id", name, *args], capture_output=True,
+                text=True, timeout=60 if command == "start" else 12,
+                env=env)
+            if not check:
+                return result.returncode == 0
+            if result.returncode:
+                raise RuntimeError(result.stderr or result.stdout)
+            return json.loads(result.stdout)
+
+        def check_state(name, expected_live, duration):
+            # Poll throughout the deadline, just as a viewer does.
+            end = time.monotonic() + duration
+            while time.monotonic() < end:
+                live = cli("status", name, check=False)
+                if not live:
+                    if expected_live:
+                        raise AssertionError("workspace expired with live work")
+                    events = cli("events", name)["events"]
+                    assert any(event["kind"] == "workspace_empty_timeout" for event in events), "missing timeout event"
+                    assert not cli("manifest", name)["manifest"]["ready"], "stopped manifest still ready"
+                    return
+                time.sleep(0.12)
+            if not expected_live:
+                raise AssertionError("workspace survived the empty deadline")
+
+        def check_case(name, action, timeout_seconds=1):
+            try:
+                if name.startswith("clock-"):
+                    clock_offset.write_text("0")
+                status = cli("start", name, "--ack-hidden-workspace", "--session", backend,
+                             "--purpose", "Empty workspace test",
+                             timeout_seconds=timeout_seconds)["status"]
+                action(name, status)
+                print(f"PASS {name}", flush=True)
+            except Exception as error:
+                failures.append(name)
+                print(f"FAIL {name}: {error}", flush=True)
+            finally:
+                cli("stop", name, check=False)
+
+        def window_case(name, status):
+            managed = name == "untitled"
+            env = dict(environment, DISPLAY=status["display"], XAUTHORITY=status["xauthority_path"])
+            client = subprocess.Popen([sys.executable, __file__, "--window", "managed" if managed else "unmanaged"],
+                                      env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            try:
+                assert select.select([client.stdout], [], [], 4)[0], "test window did not map"
+                window = int(client.stdout.readline())
+                assert window > 0
+                if managed:
+                    subprocess.run(["xdotool", "windowminimize", "--sync", str(window)],
+                                   env=env, check=True, timeout=5, capture_output=True)
+                check_state(name, True, 3)
+            finally:
+                client.stdin.close()
+                client.wait(timeout=4)
+            check_state(name, False, 5)
+
+        def descendant_case(name, status):
+            ready = root / name
+            # The descendant deliberately clears its environment, can create a
+            # new session, and has no windows or terminal to protect it.
+            code = (
+                "import ctypes, os, sys, time; "
+                # PR_SET_DUMPABLE also makes this child's environment unreadable.
+                + ("os.setsid(); assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0; " if name == "new-session" else "")
+                + "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(4)"
+            )
+            cli("launch", name, "--", "sh", "-c", 'env -i "$@" &', "_", sys.executable, "-c", code, str(ready))
+            check_state(name, True, 3)
+            assert ready.exists(), "background child did not start"
+            stat = Path("/proc", ready.read_text(), "stat")
+            birth = stat.read_bytes().rsplit(b") ", 1)[1].split()[19]
+            check_state(name, False, 7)
+            if stat.exists():
+                assert stat.read_bytes().rsplit(b") ", 1)[1].split()[19] != birth, "adopted child was not reaped"
+
+        def clipboard_case(name, _):
+            cli("clipboard-set", name, "workspace-owned clipboard")
+            assert cli("clipboard-get", name)["clipboard"]["content"] == "workspace-owned clipboard"
+            check_state(name, False, 5)
+
+        def terminal_case(name, _):
+            client = Mcp(binary, root / "mcp.log", environment, headless=True)
+            try:
+                terminal = client.tool("workspace_run_in_terminal", {
+                    "id": name, "terminal_id": "job", "command": ["sleep", "30"],
+                }, timeout=10)["terminal"]
+                cli("kill-app", name, terminal["app_id"])
+                check_state(name, True, 3)
+                client.tool("workspace_terminal_read", {"id": name, "terminal_id": "job"}, timeout=5)
+                subprocess.run(["tmux", "-S", terminal["tmux_socket_path"], "kill-session", "-t", "job"],
+                               check=True, timeout=4, capture_output=True)
+                check_state(name, False, 8)
+            finally:
+                client.close()
+
+        def clock_forward(name, _):
+            check_state(name, True, 1)
+            cli("run", name, "--", "/bin/true")
+            clock_offset.write_text("3600")
+            check_state(name, True, 4)
+            check_state(name, False, 7)
+
+        def clock_backward(name, _):
+            clock_offset.write_text("-3600")
+            check_state(name, False, 5)
+
+        check_case("poll", lambda name, _: check_state(name, False, 5))
+        check_case("disabled", lambda name, _: check_state(name, True, 3), timeout_seconds=0)
+        check_case("child", descendant_case)
+        check_case("new-session", descendant_case)
+        check_case("untitled", window_case)
+        if backend in ("x11", "i3"):
+            check_case("unmanaged", window_case)
+        check_case("clipboard", clipboard_case)
+        if shutil.which("tmux") and shutil.which("xterm"):
+            check_case("terminal", terminal_case, timeout_seconds=2)
+        else:
+            print("SKIP terminal (requires tmux and xterm)", flush=True)
+        if backend == "x11":
+            fixture = Path(__file__).parent / "fixtures" / "shift_realtime.c"
+            subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+                            str(fixture), "-o", str(clock_library)], timeout=15, check=True)
+            check_case("clock-forward", clock_forward, timeout_seconds=4)
+            check_case("clock-backward", clock_backward, timeout_seconds=2)
+        if failures:
+            raise SystemExit(f"failed cases: {', '.join(failures)}")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--window"]:
+        open_window(sys.argv[2] == "unmanaged")
+    else:
+        smoke(os.environ.get("AGENT_WORKSPACE_BIN", "agent-workspace-linux"), sys.argv[1] if len(sys.argv) > 1 else "x11")

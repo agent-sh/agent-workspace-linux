@@ -1,5 +1,7 @@
 #[path = "terminal_cleanup.rs"]
 mod terminal_cleanup;
+#[path = "workspace_children.rs"]
+mod workspace_children;
 
 use crate::approval::{hidden_workspace_acknowledgement, ApprovalBundle};
 use crate::control::{self, McpControlMode};
@@ -3275,7 +3277,24 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
         Some("initialize missing live control state for workspace daemon".to_string()),
     )?;
 
+    let empty_timeout_seconds = empty_workspace_timeout_seconds();
+    if empty_timeout_seconds != 0 {
+        // This process runs a single workspace. Set the helper identity before
+        // starting the backend, which may start threads and desktop services.
+        env::set_var(workspace_children::HELPER_SESSION, &options.session_id);
+    }
     let mut session = options.session.start(&mut options)?;
+    let children = if empty_timeout_seconds == 0 {
+        None
+    } else {
+        workspace_children::WorkspaceChildren::track()
+            .map_err(|error| {
+                eprintln!(
+                    "workspace child tracking unavailable, keeping workspace alive: {error:#}"
+                );
+            })
+            .ok()
+    };
 
     let listener = UnixListener::bind(&options.socket_path)
         .with_context(|| format!("failed to bind {}", options.socket_path.display()))?;
@@ -3316,6 +3335,7 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
             apps: Vec::new(),
         },
         apps: Vec::new(),
+        empty_since: Some(Instant::now()),
         window_app_ids: BTreeMap::new(),
         event_path,
         next_event_sequence: 1,
@@ -3349,8 +3369,6 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
     listener
         .set_nonblocking(true)
         .context("failed to make the workspace socket non-blocking")?;
-    let empty_timeout_seconds = empty_workspace_timeout_seconds();
-    let mut empty_since_unix = Some(unix_now());
     // The check keeps its own beat. Tying it to client silence would let a
     // client that asks often enough keep an empty workspace alive for ever. A
     // short timeout also gets a shorter beat, so it still fires on time.
@@ -3393,34 +3411,26 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
             continue;
         }
         next_check_at = now + check_interval;
-        if empty_timeout_seconds == 0 {
+        let Some(children) = &children else {
             continue;
-        }
+        };
         // A launched app can exit after the last client left, so its cached flag
         // has to be refreshed here; nothing else runs it.
-        if let Err(error) = refresh_apps(&mut state) {
+        let refreshed = refresh_apps(&mut state).inspect_err(|error| {
             eprintln!("workspace app status refresh failed: {error:#}");
-        }
-        let in_use = state.apps.iter().any(|app| app.info.running)
+        });
+        let adopted_work = children.has_adopted_work(&state);
+        let in_use = refreshed.is_err()
+            || adopted_work.unwrap_or(true)
+            || state.apps.iter().any(|app| app.info.running)
             || workspace_has_live_terminal(&state)
             || workspace_has_window(&state);
-        match (in_use, empty_since_unix) {
-            // Something runs here: this workspace is in use.
-            (true, _) => empty_since_unix = None,
-            // Everything that ran here has finished: start the clock, but never
-            // earlier than the last app that stopped. A short app can start and
-            // end between two checks.
-            (false, previous) => {
-                let newest_stop = state
-                    .apps
-                    .iter()
-                    .filter_map(|app| app.info.stopped_at_unix)
-                    .max()
-                    .unwrap_or(0);
-                empty_since_unix = Some(empty_clock_start(previous, unix_now(), newest_stop));
-            }
-        }
-        if empty_workspace_expired(unix_now(), empty_since_unix, empty_timeout_seconds) {
+        if empty_workspace_expired(
+            &mut state.empty_since,
+            in_use,
+            Instant::now(),
+            Duration::from_secs(empty_timeout_seconds),
+        ) {
             record_event(
                 &mut state,
                 "workspace_empty_timeout",
@@ -4392,6 +4402,7 @@ fn workspace_environment(status: &WorkspaceStatus) -> WorkspaceEnvironment {
 struct DaemonState {
     status: WorkspaceStatus,
     apps: Vec<AppProcess>,
+    empty_since: Option<Instant>,
     window_app_ids: BTreeMap<String, String>,
     event_path: PathBuf,
     next_event_sequence: u64,
@@ -6984,6 +6995,7 @@ fn spawn_app(state: &mut DaemonState, spec: LaunchSpec) -> Result<WorkspaceApp> 
         child_command.current_dir(cwd);
     }
     crate::launch::configure_launch_environment(&mut child_command, &state.status, &spec.env);
+    child_command.env_remove(workspace_children::HELPER_SESSION);
     child_command.process_group(0);
     let child = child_command
         .spawn()
@@ -7015,6 +7027,8 @@ fn spawn_app(state: &mut DaemonState, spec: LaunchSpec) -> Result<WorkspaceApp> 
         info: info.clone(),
         child,
     });
+    // This also catches a launcher that starts and exits between timer ticks.
+    state.empty_since = None;
     Ok(info)
 }
 
@@ -9421,16 +9435,17 @@ fn empty_workspace_timeout_seconds() -> u64 {
         .unwrap_or(DEFAULT_EMPTY_WORKSPACE_TIMEOUT_SECONDS)
 }
 
-fn empty_workspace_expired(now: u64, empty_since: Option<u64>, timeout_seconds: u64) -> bool {
-    timeout_seconds > 0
-        && empty_since.is_some_and(|since| now.saturating_sub(since) >= timeout_seconds)
-}
-
-/// When the workspace became empty. It is never earlier than the last app that
-/// stopped: a short-lived app can start and finish between two checks, and the
-/// timeout should count from that app, not from before it.
-fn empty_clock_start(previous: Option<u64>, now: u64, newest_stop: u64) -> u64 {
-    previous.unwrap_or(now).max(newest_stop)
+fn empty_workspace_expired(
+    empty_since: &mut Option<Instant>,
+    in_use: bool,
+    now: Instant,
+    timeout: Duration,
+) -> bool {
+    if in_use {
+        *empty_since = None;
+        return false;
+    }
+    now.duration_since(*empty_since.get_or_insert(now)) >= timeout
 }
 
 /// A managed terminal outlives the window that opened it, and stopping the
@@ -9452,35 +9467,18 @@ fn workspace_has_live_terminal(state: &DaemonState) -> bool {
 /// A launcher can exit while the app it started keeps running
 /// (`sh -c 'app &'`), so a window on the display still counts as in use.
 fn workspace_has_window(state: &DaemonState) -> bool {
-    match list_workspace_windows_for_state(state, true) {
-        Ok(windows) => windows
-            .iter()
-            .any(|window| window_counts_as_live(&state.status, window)),
-        // A window list that cannot be read is not empty.
-        Err(_) => true,
+    let status = &state.status;
+    match status.session.backend {
+        SessionBackend::X11 | SessionBackend::I3 => crate::desktop::x11::has_client_windows(status),
+        _ => list_workspace_windows(status, true).map(|windows| {
+            windows.iter().any(|window| {
+                !status
+                    .window_manager_pid
+                    .is_some_and(|manager| window.pid == Some(manager))
+            })
+        }),
     }
-}
-
-fn window_counts_as_live(status: &WorkspaceStatus, window: &WorkspaceWindow) -> bool {
-    // The window manager owns a window of its own; it is not an app.
-    if status
-        .window_manager_pid
-        .is_some_and(|manager| window.pid == Some(manager))
-    {
-        return false;
-    }
-    if matches!(
-        status.session.backend,
-        SessionBackend::X11 | SessionBackend::I3
-    ) {
-        // Openbox and i3 are X11 window managers that keep support windows of
-        // their own, while a minimised app window keeps its title. The other
-        // backends list only real clients, where a minimised window can have no
-        // title at all.
-        window.visible || !window.title.trim().is_empty()
-    } else {
-        true
-    }
+    .unwrap_or(true)
 }
 
 /// Wait for a client connection, or return when the interval passes.
@@ -9515,27 +9513,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_empty_workspace_expires_only_when_quiet_and_app_free() {
-        // Nothing has run for longer than the timeout: stop it.
-        assert!(empty_workspace_expired(1_000, Some(0), 600));
-        // Something is running, so there is no empty clock.
-        assert!(!empty_workspace_expired(1_000, None, 600));
-        // Not empty long enough yet.
-        assert!(!empty_workspace_expired(500, Some(0), 600));
-        // Zero disables the timeout.
-        assert!(!empty_workspace_expired(u64::MAX, Some(0), 0));
-        // A clock that goes backwards must not stop anything.
-        assert!(!empty_workspace_expired(10, Some(1_000), 600));
-    }
-
-    #[test]
-    fn a_short_lived_app_restarts_the_empty_clock() {
-        // First empty observation after start.
-        assert_eq!(empty_clock_start(None, 100, 0), 100);
-        // An app stopped at 90 while the clock said 80: count from the app.
-        assert_eq!(empty_clock_start(Some(80), 100, 90), 90);
-        // Nothing stopped later than the clock: keep it.
-        assert_eq!(empty_clock_start(Some(80), 100, 70), 80);
+    fn collection_requires_one_uninterrupted_monotonic_interval() {
+        let start = Instant::now();
+        let timeout = Duration::from_secs(30);
+        let mut since = Some(start);
+        assert!(!empty_workspace_expired(
+            &mut since,
+            false,
+            start + timeout / 2,
+            timeout
+        ));
+        assert!(!empty_workspace_expired(
+            &mut since,
+            true,
+            start + timeout,
+            timeout
+        ));
+        assert!(!empty_workspace_expired(
+            &mut since,
+            false,
+            start + timeout * 2,
+            timeout
+        ));
+        assert!(empty_workspace_expired(
+            &mut since,
+            false,
+            start + timeout * 3,
+            timeout
+        ));
     }
 
     // 2026-10-26: a note before the error hid GNOME's scale message.
@@ -10097,6 +10102,7 @@ mod tests {
         DaemonState {
             status,
             apps: Vec::new(),
+            empty_since: Some(Instant::now()),
             window_app_ids: BTreeMap::new(),
             event_path: runtime_dir.join(EVENT_LOG_FILE),
             next_event_sequence: 1,

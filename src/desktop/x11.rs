@@ -19,6 +19,19 @@ pub(crate) struct X11DesktopControl<'a> {
     status: &'a WorkspaceStatus,
 }
 
+pub(crate) fn has_client_windows(status: &WorkspaceStatus) -> Result<bool> {
+    let manager = status
+        .window_manager_pid
+        .context("missing X11 window manager PID")?;
+    let output = workspace_command(status, daemon_executable_path()?)
+        .args(["__xtest", "has-clients", &manager.to_string()])
+        .output()?;
+    output_text(output, "X11 client liveness")?
+        .trim()
+        .parse()
+        .context("invalid X11 client liveness")
+}
+
 impl<'a> X11DesktopControl<'a> {
     pub(crate) fn new(status: &'a WorkspaceStatus) -> Self {
         Self { status }
