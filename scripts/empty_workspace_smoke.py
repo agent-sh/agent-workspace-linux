@@ -259,6 +259,64 @@ def smoke(binary, backend, cases):
                     finish.cancel()
                     finish.join()
 
+        def active_reader(name, status):
+            # Keep the workspace running so the progressing-reader case tests
+            # the I/O timer independently of the one-second collection timer.
+            cli("launch", name, "--", "sleep", "30")
+            with report_socket(name, status) as peer:
+                started = threading.Event()
+                # In the non-stop case the ordinary transfer spans more than
+                # one entire five-second reply inactivity budget.
+                read_delay = 0.045 if name == "active-reader" else 0.012
+
+                def read_report():
+                    body = bytearray()
+                    while not body.endswith(b"\n"):
+                        chunk = peer.recv(8192)
+                        if not chunk:
+                            raise AssertionError(f"active report truncated at {len(body)} bytes")
+                        body.extend(chunk)
+                        started.set()
+                        time.sleep(read_delay)
+                    return json.loads(body)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                    report = executor.submit(read_report)
+                    assert started.wait(3), "report reader did not start"
+                    if name == "active-stop":
+                        assert cli("stop", name)["ok"]
+                        still_reading = not report.done()
+                    reply = report.result(timeout=10)
+                    assert reply["ok"] and not reply["app_log"]["truncated"]
+                    assert reply["app_log"]["content"] == "A" * 1048576 + "\n"
+                    if name == "active-stop":
+                        assert still_reading, "stop waited for the active report to finish"
+                        assert not cli("manifest", name)["manifest"]["ready"]
+
+        def paused_reader(name, status):
+            # An abandoned ordinary report releases its socket even while an
+            # app still keeps the workspace running. HUP can be observed
+            # without reading the bytes already buffered in the peer.
+            cli("launch", name, "--", "sleep", "30")
+            with report_socket(name, status) as peer:
+                poll = select.poll()
+                poll.register(peer, select.POLLHUP)
+                assert not poll.poll(2000), "paused report inherited the one-second workspace timeout"
+                assert poll.poll(5000), "paused report survived its five-second inactivity budget"
+                assert cli("status", name)["ready"]
+
+        def unread_report_deadline(name, status):
+            daemon = os.pidfd_open(status["daemon_pid"])
+            try:
+                with report_socket(name, status):
+                    # Hold the reply open. Explicit stop takes effect even if
+                    # the socket remains backpressured for its entire budget.
+                    assert cli("stop", name)["ok"]
+                    assert not cli("manifest", name)["manifest"]["ready"]
+                    assert select.select([daemon], [], [], 7)[0], "unread report held daemon past shutdown grace"
+            finally:
+                os.close(daemon)
+
         def slow_reader_expiry(name, status):
             with report_socket(name, status):
                 manifest = Path(status["runtime_dir"]) / "workspace.json"
@@ -358,6 +416,10 @@ def smoke(binary, backend, cases):
             check_case("backend-exit", backend_exit, timeout_seconds=2)
             check_case("slow-reader", slow_reader, timeout_seconds=0)
             check_case("slow-stop", slow_reader_stop, timeout_seconds=0)
+            check_case("active-stop", active_reader, timeout_seconds=0)
+            check_case("active-reader", active_reader)
+            check_case("paused-reader", paused_reader)
+            check_case("unread-stop", unread_report_deadline)
             check_case("report-expiry", slow_reader_expiry)
             check_case("queued-frame", queued_frame)
             check_case("display-pause", display_pause)
