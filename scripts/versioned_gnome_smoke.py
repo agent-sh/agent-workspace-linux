@@ -97,6 +97,8 @@ try:
     runtime = Path(status['runtime_dir'])
     compositor = (runtime / 'gnome.log').read_text()
     assert 'mutter 46.' in compositor and 'Created surfaceless renderer without GPU' in compositor
+    output = json.loads((runtime / 'output-config.json').read_text())
+    assert output['shell_version'].startswith('46.') and output['hardware_accelerated'] is False, output
     reported = client.tool('workspace_run_app', {'id': ID, 'command': ['gnome-shell', '--version'],
                             'timeout_ms': 10000, 'kill_on_timeout': True})
     assert reported['run']['succeeded'] and 'GNOME Shell 46.' in reported['run']['stdout']['content'], reported

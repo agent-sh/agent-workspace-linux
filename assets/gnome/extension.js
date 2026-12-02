@@ -107,7 +107,12 @@ export default class Workspace extends Extension {
         const button = (b, pressed) => this._pointer.notify_button(time(), b, pressed ? Clutter.ButtonState.PRESSED : Clutter.ButtonState.RELEASED);
         const key = (k, pressed) => this._keyboard.notify_keyval(time(), k, pressed ? Clutter.KeyState.PRESSED : Clutter.KeyState.RELEASED);
         switch (q.op) {
-        case 'probe': return {ready: !Main.layoutManager._startingUp, display: GLib.getenv('DISPLAY'), xauthority: GLib.getenv('XAUTHORITY'), scale: s, width: Math.round(global.stage.width*s), height: Math.round(global.stage.height*s), monitors: global.display.get_n_monitors(), session_mode: global.session_mode, has_run_dialog: Main.sessionMode.hasRunDialog, has_overview: Main.sessionMode.hasOverview};
+        case 'probe': return {
+            ready: !Main.layoutManager._startingUp, display: GLib.getenv('DISPLAY'), xauthority: GLib.getenv('XAUTHORITY'),
+            shell_version: Config.PACKAGE_VERSION, hardware_accelerated: global.backend.is_rendering_hardware_accelerated(),
+            scale: s, width: Math.round(global.stage.width*s), height: Math.round(global.stage.height*s),
+            monitors: global.display.get_n_monitors(), session_mode: global.session_mode,
+            has_run_dialog: Main.sessionMode.hasRunDialog, has_overview: Main.sessionMode.hasOverview};
         case 'windows': return this._windows().filter(w => q.hidden || !w.minimized).map(w => this._describe(w));
         case 'active': return global.display.focus_window ? this._describe(global.display.focus_window) : null;
         case 'window': return this._describe(this._window(q.id));
@@ -137,7 +142,11 @@ export default class Workspace extends Extension {
             // Optional focus guard: check and send in one compositor turn.
             if (q.focus !== undefined && this._focusId() !== q.focus)
                 throw new Error(`Window ${q.focus} lost focus before key input`);
-            for(const k of q.keys) key(k,true); for(const k of [...q.keys].reverse()) key(k,false); break;
+            for (let i = 0; i < (q.repeat ?? 1); i++) {
+                for (const k of q.keys) key(k, true);
+                for (const k of [...q.keys].reverse()) key(k, false);
+            }
+            break;
         }
         case 'text': {
             const window = global.display.focus_window;

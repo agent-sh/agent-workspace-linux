@@ -153,6 +153,7 @@ impl KwinSession {
                 "kwin_core.debug=true;KWIN_UTILS.debug=true",
             )
             .env("QT_QUICK_BACKEND", "software")
+            .env("LIBGL_ALWAYS_SOFTWARE", "1")
             .env("HOME", runtime.join("session-home"))
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
@@ -171,11 +172,6 @@ impl KwinSession {
                 "--xwayland",
             ])
             .arg(&helper);
-        // KWin needs a render node to exist, but if this user cannot open one it
-        // still has to draw something.
-        if !crate::session::render_node_available() {
-            command.env("LIBGL_ALWAYS_SOFTWARE", "1");
-        }
         prepare_child(&mut command);
         command.stdout(Stdio::from(fs::File::create(runtime.join("kwin.log"))?));
         command.stderr(Stdio::from(

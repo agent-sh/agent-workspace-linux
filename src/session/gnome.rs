@@ -10,6 +10,7 @@ use std::{
 };
 
 pub(crate) const WAYLAND_SOCKET: &str = "workspace-wayland";
+const HOST_SHELL_MAJORS: std::ops::RangeInclusive<u32> = 48..=51;
 
 /// The workspace session bus. Apps on it do not get capture, remote input,
 /// privileged Wayland or Shell control; those stay with the daemon. The daemon itself uses
@@ -43,6 +44,38 @@ pub(crate) fn blockers() -> Vec<String> {
     blockers_for(None)
 }
 
+fn shell_major(actual: &str, requested: Option<super::runtime::Version>) -> Result<u32> {
+    let major = actual
+        .split('.')
+        .next()
+        .and_then(|part| part.parse::<u32>().ok())
+        .with_context(|| format!("Unrecognized GNOME Shell version {actual}."))?;
+    match requested {
+        Some(version) if !version.matches(actual) => {
+            bail!("Prepared GNOME runtime provides Shell {actual}, requested {version}.")
+        }
+        None if !HOST_SHELL_MAJORS.contains(&major) => {
+            bail!("Native GNOME workspaces require GNOME Shell 48 through 51 and matching Mutter libraries. Found Shell {actual}.")
+        }
+        _ => Ok(major),
+    }
+}
+
+fn installed_shell_major(requested: Option<super::runtime::Version>) -> Result<u32> {
+    let output = Command::new("timeout")
+        .args(["5s", "gnome-shell", "--version"])
+        .output()
+        .context("read GNOME Shell version")?;
+    if !output.status.success() {
+        bail!("gnome-shell --version exited with {}.", output.status);
+    }
+    let version = std::str::from_utf8(&output.stdout)?
+        .split_whitespace()
+        .last()
+        .context("gnome-shell --version returned no version")?;
+    shell_major(version, requested)
+}
+
 pub(crate) fn blockers_for(version: Option<super::runtime::Version>) -> Vec<String> {
     let mut blockers: Vec<String> = [
         "gnome-shell",
@@ -54,31 +87,11 @@ pub(crate) fn blockers_for(version: Option<super::runtime::Version>) -> Vec<Stri
     ]
     .into_iter()
     .filter(|name| !command_path_check(name).ok)
-    .map(|name| {
-        format!("Install {name} for native GNOME workspaces (GNOME Shell/Mutter 48 or newer).")
-    })
+    .map(|name| format!("Install {name} for native GNOME workspaces."))
     .collect();
     if command_path_check("gnome-shell").ok {
-        let compatible = Command::new("timeout")
-            .args(["5s", "gnome-shell", "--version"])
-            .output()
-            .ok()
-            .filter(|r| r.status.success())
-            .and_then(|r| String::from_utf8(r.stdout).ok())
-            .and_then(|v| v.split_whitespace().last().map(str::to_owned))
-            .is_some_and(|v| match version {
-                Some(version) => version.matches(&v),
-                None => v
-                    .split('.')
-                    .next()
-                    .and_then(|major| major.parse::<u32>().ok())
-                    .is_some_and(|major| major >= 48),
-            });
-        if !compatible {
-            blockers.push(match version {
-                Some(version) => format!("Prepared GNOME runtime does not provide requested Shell {version}."),
-                None => "Native GNOME workspaces require GNOME Shell 48 or newer and matching Mutter libraries.".into(),
-            });
+        if let Err(error) = installed_shell_major(version) {
+            blockers.push(error.to_string());
         }
     }
     blockers
@@ -147,6 +160,7 @@ impl GnomeSession {
         if options.width == 0 || options.height == 0 {
             bail!("workspace dimensions must be positive");
         }
+        let major = installed_shell_major(options.session.version)?;
         let runtime = &options.runtime_dir;
         for directory in [
             "session-config",
@@ -196,13 +210,15 @@ impl GnomeSession {
             ("org.gnome.shell", "enabled-extensions", "[]"),
             ("org.gnome.shell", "disabled-extensions", "[]"),
         ];
-        // Mutter needs this switch before it accepts a fractional scale, on a
-        // prepared runtime and on a host session alike.
-        settings.push((
-            "org.gnome.mutter",
-            "experimental-features",
-            "['scale-monitor-framebuffer']",
-        ));
+        // Fractional scaling became standard in Mutter 50. Mutter 51
+        // removed the combined experimental-features key.
+        if major < 50 {
+            settings.push((
+                "org.gnome.mutter",
+                "experimental-features",
+                "['scale-monitor-framebuffer']",
+            ));
+        }
         for (schema, key, value) in settings {
             let mut command = Command::new("timeout");
             configure_process_environment(&mut command, runtime, "", &options.xauthority_path);
@@ -626,6 +642,24 @@ pub(crate) fn cleanup_stale_processes(pid: Option<u32>, dry_run: bool, actions: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supported_shell_versions_match_the_control_extension() {
+        let metadata: serde_json::Value =
+            serde_json::from_str(include_str!("../../assets/gnome/metadata.json")).unwrap();
+        let mut versions = vec!["46".to_owned()];
+        versions.extend(HOST_SHELL_MAJORS.map(|major| major.to_string()));
+        assert_eq!(metadata["shell-version"], serde_json::json!(versions));
+        for major in HOST_SHELL_MAJORS {
+            assert_eq!(shell_major(&format!("{major}.1"), None).unwrap(), major);
+        }
+        for unsupported in ["46.2", "47.9", "52.0", "unknown"] {
+            assert!(shell_major(unsupported, None).is_err());
+        }
+        let prepared = Some("46".parse().unwrap());
+        assert_eq!(shell_major("46.2", prepared).unwrap(), 46);
+        assert!(shell_major("48.2", prepared).is_err());
+    }
 
     const OURS: &[u8] = b"/usr/bin/gnome-shell\0--headless\0--wayland-display\0workspace-wayland\0--mode\0agent-workspace\0--virtual-monitor\x001200x900\0";
 
