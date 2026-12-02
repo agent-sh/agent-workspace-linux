@@ -3361,6 +3361,13 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
                     eprintln!("workspace app status refresh failed: {error:#}");
                 }
                 let has_running_apps = state.apps.iter().any(|app| app.info.running);
+                // A launcher can exit while the app it started keeps running
+                // (`sh -c 'app &'`), so windows count too.
+                let has_windows = match list_workspace_windows_for_state(&state, true) {
+                    Ok(windows) => !windows.is_empty(),
+                    // A window list that cannot be read is not empty.
+                    Err(_) => true,
+                };
                 // A managed terminal outlives the window that opened it, and
                 // its job would be killed with the workspace.
                 let has_live_terminals = match terminal_cleanup::cleanup(
@@ -3374,7 +3381,10 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
                     // Terminal liveness that cannot be checked is not empty.
                     Err(_) => true,
                 };
-                match (has_running_apps || has_live_terminals, empty_since_unix) {
+                match (
+                    has_running_apps || has_live_terminals || has_windows,
+                    empty_since_unix,
+                ) {
                     // Something runs here: this workspace is in use.
                     (true, _) => empty_since_unix = None,
                     // Everything that ran here has finished: start the clock.
