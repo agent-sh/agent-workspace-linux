@@ -3484,6 +3484,10 @@ struct WorkspaceLock {
 
 impl WorkspaceLock {
     fn acquire(runtime_dir: &Path) -> Result<Self> {
+        // The lock is taken before the workspace directory is created, so the
+        // base has to be trusted first; otherwise a planted link or a held lock
+        // in a shared location stands in for it.
+        verify_runtime_base(runtime_dir)?;
         let name = runtime_dir
             .file_name()
             .context("workspace runtime directory has no name")?
@@ -3492,20 +3496,14 @@ impl WorkspaceLock {
         let base = runtime_dir
             .parent()
             .context("workspace runtime directory has no parent")?;
-        if !base.exists() {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(PRIVATE_RUNTIME_DIR_MODE)
-                .create(base)
-                .with_context(|| format!("failed to create {}", base.display()))?;
-        }
         let path = base.join(format!("{name}.lock"));
+        use std::os::unix::fs::OpenOptionsExt;
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .with_context(|| format!("failed to open {}", path.display()))?;
         use std::os::unix::io::AsRawFd;
@@ -3894,6 +3892,17 @@ fn client_terminal_socket_path(runtime: &Path, id: &str) -> PathBuf {
 /// `/tmp` fallback, so never follow a symlink or reuse a directory another user
 /// created or can write: either would let them swap sockets and auth files.
 fn create_private_runtime_dir(path: &Path) -> Result<()> {
+    verify_runtime_base(path)?;
+    create_private_dir(path, "workspace runtime directory")?;
+    Ok(())
+}
+
+/// ROOT and BASE above `path` exist, belong to this user, are real
+/// directories, and ROOT is private. Anything taken before the workspace
+/// directory exists, such as the cleanup lock, has to check these itself:
+/// ROOT may be the predictable `/tmp` fallback, where another user can plant a
+/// file for us to follow.
+fn verify_runtime_base(path: &Path) -> Result<()> {
     let base = path
         .parent()
         .context("workspace runtime directory has no parent")?;
@@ -3918,15 +3927,15 @@ fn create_private_runtime_dir(path: &Path) -> Result<()> {
             root.display()
         );
     }
-    for (dir, what) in [
-        (base, "workspace runtime base"),
-        (path, "workspace runtime directory"),
-    ] {
-        create_owned_private_dir(dir, what)?;
-        // Older releases created these with the process umask (often 0775).
-        fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_RUNTIME_DIR_MODE))
-            .with_context(|| format!("failed to set private permissions on {}", dir.display()))?;
-    }
+    create_private_dir(base, "workspace runtime base")?;
+    Ok(())
+}
+
+fn create_private_dir(dir: &Path, what: &str) -> Result<()> {
+    create_owned_private_dir(dir, what)?;
+    // Older releases created these with the process umask (often 0775).
+    fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_RUNTIME_DIR_MODE))
+        .with_context(|| format!("failed to set private permissions on {}", dir.display()))?;
     Ok(())
 }
 
