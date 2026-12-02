@@ -319,13 +319,15 @@ try:
         limited_file = project / 'limited.json'
         limited = ws(id, 'launch', '--wait-window', '--window-timeout-ms', 10000, '--',
             'env', 'GDK_BACKEND=x11', 'GTK_IM_MODULE=simple', 'GNOME_FIXTURE_ENTRY_ROLE=search-box',
-            'GNOME_FIXTURE_MAX_LENGTH=6', 'GNOME_FIXTURE_APP_ID=org.agent_sh.GnomeLimitedFixture',
+            'GNOME_FIXTURE_MAX_LENGTH=6', 'GNOME_FIXTURE_REJECT_TEXT=#',
+            'GNOME_FIXTURE_APP_ID=org.agent_sh.GnomeLimitedFixture',
             'python3', '/opt/gnome-probe/gnome_fixture.py', str(limited_file))
         ws(id, 'focus-window', limited['windows'][0]['id'])
         ws(id, 'type', 'Qzz')
         for keys, first, retry in [
             (['ctrl+Home', 'Right'], 'original text, caret and selection were restored', 'were restored'),
             (['ctrl+a'], 'original text, caret and selection were restored', 'were restored'),
+            (['ctrl+End', 'ctrl+shift+Home'], 'original text, caret and selection were restored', 'were restored'),
             (['ctrl+Home', 'shift+Right'], 'Restore the original selection', 'already changed this GTK field'),
         ]:
             for key in keys:
@@ -333,6 +335,40 @@ try:
             command('workspace', 'type', '--id', id, 'abcdefg', expected=False, failure=first)
             command('workspace', 'type', '--id', id, 'abcdefg', expected=False, failure=retry)
             wait(lambda: json.loads(limited_file.read_text())['text'] == 'Qzz', 'rejected GTK insertion preserves original contents on retry')
+
+        def limited_state():
+            state = json.loads(limited_file.read_text())
+            return state['text'], state['caret']
+
+        ws(id, 'key', 'ctrl+a')
+        for _ in range(2):
+            command('workspace', 'type', '--id', id, '#', expected=False, failure='were restored')
+            wait(lambda: limited_state() == ('Qzz', 3), 'GTK restores selected text after filtering the native character')
+        for original, typed, fits in [
+            ('QxyzUV', 'w', False),
+            ('QxyzUV', 'x', False),
+            ('QxyzU', 'w', True),
+            ('QxyzU', 'abc', False),
+            ('Qe\u0301zUV', 'w', False),
+            ('Qe\u0301zU', 'w', True),
+            ('Q👩\u200d🚀UV', 'w', False),
+            ('QxyzUV', '#', False),
+        ]:
+            ws(id, 'key', 'ctrl+a')
+            ws(id, 'type', original)
+            ws(id, 'key', 'ctrl+Home')
+            ws(id, 'key', 'Right')
+            ws(id, 'key', 'Insert')
+            wait(lambda: limited_state() == (original, 1), 'GTK overwrite fixture before insertion')
+            if fits:
+                ws(id, 'type', typed)
+                wait(lambda: limited_state() == (original[:1] + typed + original[1:], 1 + len(typed)),
+                     'GTK overwrite insertion preserves the original grapheme at the field limit')
+            else:
+                for _ in range(2):
+                    command('workspace', 'type', '--id', id, typed, expected=False, failure='were restored')
+                    wait(lambda: limited_state() == (original, 1), 'rejected GTK overwrite restores text and caret')
+            ws(id, 'key', 'Insert')
     legacy = ws(id, 'launch', '--wait-window', '--window-timeout-ms', 10000, '--', 'xterm', '-e', 'sh', '-c', 'printf %s "$DBUS_SESSION_BUS_ADDRESS" > "$1/legacy"; exec tail -f /dev/null', 'sh', str(project))
     assert legacy['windows'], legacy
     wait(lambda: (project / 'legacy').exists() and (project / 'legacy').read_text(), 'XWayland client')
