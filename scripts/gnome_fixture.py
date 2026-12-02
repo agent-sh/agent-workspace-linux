@@ -12,11 +12,14 @@ state = {'clicks': 0, 'activations': 0, 'text': '', 'scrolls': [], 'motions': []
 app = Gtk.Application(application_id=os.environ.get('GNOME_FIXTURE_APP_ID','org.agent_sh.GnomeFixture'))
 def save():
     state.update(scale=window.get_scale_factor(), width=window.get_width(), height=window.get_height())
+    state['caret'] = entry.get_position()
     ok, bounds = button.compute_bounds(window)
     if ok: state['button_rect']=[bounds.get_x(),bounds.get_y(),bounds.get_width(),bounds.get_height()]
     ok, bounds = entry.compute_bounds(window)
     if ok: state['entry_rect']=[bounds.get_x(),bounds.get_y(),bounds.get_width(),bounds.get_height()]
     state['role'] = entry.get_accessible_role().value_nick
+    state['accessible_caret_setter'] = any(
+        method.get_name() == 'set_caret_position' for method in Gtk.AccessibleText.__info__.get_vfuncs())
     output.write_text(json.dumps(state))
 def activate(app):
     global window, button, entry
@@ -30,6 +33,8 @@ def activate(app):
         entry = Gtk.Text(accessible_role=Gtk.AccessibleRole.SEARCH_BOX)
     else:
         entry = Gtk.Entry()
+    if os.environ.get('GNOME_FIXTURE_MAX_LENGTH'):
+        entry.set_max_length(int(os.environ['GNOME_FIXTURE_MAX_LENGTH']))
     entry.set_placeholder_text('Native text input')
     def activated(_):
         state['activations'] += 1

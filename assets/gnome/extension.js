@@ -142,9 +142,27 @@ export default class Workspace extends Extension {
             // Optional focus guard: check and send in one compositor turn.
             if (q.focus !== undefined && this._focusId() !== q.focus)
                 throw new Error(`Window ${q.focus} lost focus before key input`);
-            for (let i = 0; i < (q.repeat ?? 1); i++) {
-                for (const k of q.keys) key(k, true);
-                for (const k of [...q.keys].reverse()) key(k, false);
+            for (const k of q.keys) key(k, true);
+            for (const k of [...q.keys].reverse()) key(k, false);
+            break;
+        }
+        case 'gtk-character': {
+            if (this._focusId() !== q.focus)
+                throw new Error('Legacy GTK window lost focus before input');
+            const tap = symbol => { key(symbol, true); key(symbol, false); };
+            const c = q.codepoint;
+            if (c === 32 || (c >= 48 && c <= 57) || (c >= 97 && c <= 122)) {
+                tap(c);
+            } else {
+                // GTK's Unicode input sequence commits one scalar without
+                // changing the XWayland keymap, PRIMARY or CLIPBOARD.
+                key(Clutter.KEY_Control_L, true);
+                key(Clutter.KEY_Shift_L, true);
+                tap(Clutter.KEY_U);
+                key(Clutter.KEY_Shift_L, false);
+                key(Clutter.KEY_Control_L, false);
+                for (const digit of c.toString(16)) tap(digit.charCodeAt(0));
+                tap(Clutter.KEY_Return);
             }
             break;
         }
