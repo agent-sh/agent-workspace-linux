@@ -6,7 +6,7 @@ use crate::control::{self, McpControlMode};
 use crate::desktop::{sanitize_window_id, DesktopControl};
 use crate::launch::resolve_executable_path;
 use crate::permissions::{load_mcp_permission_state, McpPermissionState};
-use crate::session::SessionSpec;
+use crate::session::{SessionBackend, SessionSpec};
 use anyhow::{anyhow, bail, Context, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -9450,20 +9450,32 @@ fn workspace_has_live_terminal(state: &DaemonState) -> bool {
 }
 
 /// A launcher can exit while the app it started keeps running
-/// (`sh -c 'app &'`), so a window on the display still counts as in use. The
-/// window manager keeps an invisible, unnamed window of its own, which is not an
-/// app and would otherwise keep the workspace alive forever.
+/// (`sh -c 'app &'`), so a window on the display still counts as in use.
 fn workspace_has_window(state: &DaemonState) -> bool {
     match list_workspace_windows_for_state(state, true) {
-        Ok(windows) => windows.iter().any(|window| {
-            let window_manager_window = state
-                .status
-                .window_manager_pid
-                .is_some_and(|wm| window.pid == Some(wm));
-            !window_manager_window && (window.visible || !window.title.trim().is_empty())
-        }),
+        Ok(windows) => windows
+            .iter()
+            .any(|window| window_counts_as_live(&state.status, window)),
         // A window list that cannot be read is not empty.
         Err(_) => true,
+    }
+}
+
+fn window_counts_as_live(status: &WorkspaceStatus, window: &WorkspaceWindow) -> bool {
+    // The window manager owns a window of its own; it is not an app.
+    if status
+        .window_manager_pid
+        .is_some_and(|manager| window.pid == Some(manager))
+    {
+        return false;
+    }
+    if status.session.backend == SessionBackend::X11 {
+        // On X11 the window manager's support window is invisible and unnamed,
+        // while a minimised app window keeps its title. Other backends list only
+        // real clients, so a minimised window is counted whatever it is called.
+        window.visible || !window.title.trim().is_empty()
+    } else {
+        true
     }
 }
 
