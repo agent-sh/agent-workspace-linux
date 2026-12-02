@@ -2,6 +2,8 @@
 mod terminal_cleanup;
 #[path = "workspace_children.rs"]
 mod workspace_children;
+#[path = "workspace_ipc.rs"]
+mod workspace_ipc;
 
 use crate::approval::{hidden_workspace_acknowledgement, ApprovalBundle};
 use crate::control::{self, McpControlMode};
@@ -3366,9 +3368,6 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
     // keep polling: a running viewer asks every workspace for its status every
     // few seconds, so silence is not what makes a workspace abandoned. Having
     // nothing running is.
-    listener
-        .set_nonblocking(true)
-        .context("failed to make the workspace socket non-blocking")?;
     // The check keeps its own beat. Tying it to client silence would let a
     // client that asks often enough keep an empty workspace alive for ever. A
     // short timeout also gets a shorter beat, so it still fires on time.
@@ -3377,37 +3376,18 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
     } else {
         EMPTY_WORKSPACE_CHECK_INTERVAL.min(std::time::Duration::from_secs(empty_timeout_seconds))
     };
+    let mut requests = workspace_ipc::RequestListener::new(listener, check_interval)?;
     let mut next_check_at = std::time::Instant::now() + check_interval;
     loop {
-        match listener.accept() {
-            Ok((stream, _addr)) => {
-                // Accepted sockets are blocking on Linux, but say so rather than
-                // rely on that: the request handler reads whole messages.
-                stream
-                    .set_nonblocking(false)
-                    .context("failed to make an accepted workspace socket blocking")?;
-                let should_stop = match handle_stream(stream, &mut state) {
-                    Ok(should_stop) => should_stop,
-                    Err(error) => {
-                        eprintln!("workspace IPC request failed: {error:#}");
-                        false
-                    }
-                };
-                if should_stop {
-                    break;
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(error) => {
-                eprintln!("workspace IPC accept failed: {error}");
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                continue;
+        if let Some((stream, request)) = requests.next_until(next_check_at)? {
+            match handle_request(stream, request, &mut state) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) => eprintln!("workspace IPC request failed: {error:#}"),
             }
         }
         let now = std::time::Instant::now();
         if now < next_check_at {
-            // Answer the next request at once; the check waits for its beat.
-            wait_for_workspace_request(&listener, next_check_at - now)?;
             continue;
         }
         next_check_at = now + check_interval;
@@ -4416,14 +4396,11 @@ struct AppProcess {
     child: Child,
 }
 
-fn handle_stream(stream: UnixStream, state: &mut DaemonState) -> Result<bool> {
-    let mut line = String::new();
-    {
-        let mut reader = BufReader::new(&stream);
-        reader.read_line(&mut line)?;
-    }
-    let request: IpcRequest =
-        serde_json::from_str(line.trim()).context("failed to parse workspace IPC request")?;
+fn handle_request(
+    stream: UnixStream,
+    request: IpcRequest,
+    state: &mut DaemonState,
+) -> Result<bool> {
     refresh_apps(state)?;
 
     // Apply live control (active / read_only / paused) inside the daemon. The
@@ -9481,26 +9458,6 @@ fn workspace_has_window(state: &DaemonState) -> bool {
     .unwrap_or(true)
 }
 
-/// Wait for a client connection, or return when the interval passes.
-fn wait_for_workspace_request(listener: &UnixListener, timeout: std::time::Duration) -> Result<()> {
-    use std::os::unix::io::AsRawFd;
-    let mut fds = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let millis = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
-    // SAFETY: one initialized pollfd, and the listener owns the fd for the call.
-    let ready = unsafe { libc::poll(&mut fds, 1, millis) };
-    if ready < 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error).context("failed to wait for a workspace request");
-        }
-    }
-    Ok(())
-}
-
 fn unix_now_millis() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -10588,14 +10545,20 @@ mod tests {
         let name = "stop-broken-client";
         let mut state = daemon_state_for_test(name);
         fs::create_dir_all(&state.status.runtime_dir).expect("runtime dir");
-        let (server, mut client) = UnixStream::pair().expect("unix stream pair");
-
+        let listener = UnixListener::bind(&state.status.socket_path).unwrap();
+        let timeout = Duration::from_secs(2);
+        let mut requests = workspace_ipc::RequestListener::new(listener, timeout).unwrap();
+        let mut client = UnixStream::connect(&state.status.socket_path).unwrap();
         serde_json::to_writer(&mut client, &IpcRequest::Stop).expect("stop request");
         client.write_all(b"\n").expect("stop newline");
         drop(client);
 
-        let should_stop =
-            handle_stream(server, &mut state).expect("broken response should not cancel stop");
+        let (server, request) = requests
+            .next_until(Instant::now() + timeout)
+            .unwrap()
+            .unwrap();
+        let should_stop = handle_request(server, request, &mut state)
+            .expect("broken response should not cancel stop");
 
         assert!(should_stop);
         let _ = fs::remove_dir_all(&state.status.runtime_dir);
@@ -10607,16 +10570,22 @@ mod tests {
         let mut state = daemon_state_for_test(name);
         fs::create_dir_all(&state.status.runtime_dir).expect("runtime dir");
         let runtime_dir = state.status.runtime_dir.clone();
-        let (server, mut client) = UnixStream::pair().expect("unix stream pair");
+        let listener = UnixListener::bind(&state.status.socket_path).unwrap();
+        let timeout = Duration::from_secs(2);
+        let mut requests = workspace_ipc::RequestListener::new(listener, timeout).unwrap();
+        let mut client = UnixStream::connect(&state.status.socket_path).unwrap();
 
         let handler = thread::spawn(move || {
-            let should_stop = handle_stream(server, &mut state).expect("stop response");
+            let (server, request) = requests
+                .next_until(Instant::now() + timeout)
+                .unwrap()
+                .unwrap();
+            let should_stop = handle_request(server, request, &mut state).expect("stop response");
             (should_stop, state.status.ready)
         });
 
         serde_json::to_writer(&mut client, &IpcRequest::Stop).expect("stop request");
         client.write_all(b"\n").expect("stop newline");
-
         let mut response_line = String::new();
         BufReader::new(client)
             .read_line(&mut response_line)

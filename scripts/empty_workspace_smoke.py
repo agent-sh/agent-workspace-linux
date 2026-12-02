@@ -7,9 +7,12 @@ import os
 from pathlib import Path
 import select
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from kwin_mcp import Mcp
@@ -54,7 +57,7 @@ def open_window(unmanaged):
     sys.stdin.read()
 
 
-def smoke(binary, backend):
+def smoke(binary, backend, cases):
     with tempfile.TemporaryDirectory(prefix="awl.") as root:
         root = Path(root)
         runtime = root / "r"
@@ -94,6 +97,8 @@ def smoke(binary, backend):
                 raise AssertionError("workspace survived the empty deadline")
 
         def check_case(name, action, timeout_seconds=1):
+            if cases and name not in cases:
+                return
             try:
                 if name.startswith("clock-"):
                     clock_offset.write_text("0")
@@ -176,6 +181,42 @@ def smoke(binary, backend):
             clock_offset.write_text("-3600")
             check_state(name, False, 5)
 
+        def split_status(name, status):
+            # Two normal callers. The first sends its request in two pieces.
+            with socket.socket(socket.AF_UNIX) as first:
+                first.settimeout(3)
+                first.connect(status["socket_path"])
+                first.sendall(b'{"method":')
+                finish = threading.Timer(1.5, first.sendall, args=(b'"status"}\n',))
+                finish.start()
+                try:
+                    assert cli("status", name)["ready"]
+                    assert finish.is_alive(), "a complete status request waited for another caller's frame"
+                finally:
+                    finish.join(3)
+                with first.makefile("rb") as replies:
+                    assert json.loads(replies.readline())["ok"], "split status request was lost"
+
+        def backend_exit(name, status):
+            # Shut down only this fixture's session bus. Its backend retains the
+            # Child handle until the workspace stops and must still own the wait.
+            daemon_pid = status["daemon_pid"]
+            children = Path(f"/proc/{daemon_pid}/task/{daemon_pid}/children").read_text().split()
+            config = os.fsencode(Path(status["runtime_dir"]) / "session-bus.conf")
+            buses = [pid for pid in children if config in Path("/proc", pid, "cmdline").read_bytes().split(b"\0")]
+            assert len(buses) == 1
+            descriptor = os.pidfd_open(int(buses[0]))
+            try:
+                signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+                assert select.select([descriptor], [], [], 3)[0], "fixture bus did not exit"
+                cli("launch", name, "--", "sh", "-c", "sleep 4 &")
+                check_state(name, True, 3)
+                assert Path("/proc", buses[0], "stat").read_bytes().rsplit(b") ", 1)[1].startswith(b"Z "), \
+                    "collection consumed the backend's wait status"
+                check_state(name, False, 10)
+            finally:
+                os.close(descriptor)
+
         check_case("poll", lambda name, _: check_state(name, False, 5))
         check_case("disabled", lambda name, _: check_state(name, True, 3), timeout_seconds=0)
         check_case("child", descendant_case)
@@ -189,6 +230,8 @@ def smoke(binary, backend):
         else:
             print("SKIP terminal (requires tmux and xterm)", flush=True)
         if backend == "x11":
+            check_case("split-status", split_status, timeout_seconds=0)
+            check_case("backend-exit", backend_exit, timeout_seconds=2)
             fixture = Path(__file__).parent / "fixtures" / "shift_realtime.c"
             subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
                             str(fixture), "-o", str(clock_library)], timeout=15, check=True)
@@ -202,4 +245,5 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--window"]:
         open_window(sys.argv[2] == "unmanaged")
     else:
-        smoke(os.environ.get("AGENT_WORKSPACE_BIN", "agent-workspace-linux"), sys.argv[1] if len(sys.argv) > 1 else "x11")
+        smoke(os.environ.get("AGENT_WORKSPACE_BIN", "agent-workspace-linux"),
+              sys.argv[1] if len(sys.argv) > 1 else "x11", sys.argv[2:])
