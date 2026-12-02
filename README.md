@@ -56,17 +56,15 @@ sudo apt install xvfb openbox xdotool xauth x11-utils imagemagick xclip \
 
 Other backends need [their own packages](#backend-packages).
 
-**2. The binary.** Pick one:
+**2. The binary.** npm still serves 0.6.4. Until npm publishing is fixed, use the prebuilt 0.6.6 binary from [GitHub Releases](https://github.com/agent-sh/agent-workspace-linux/releases/latest) or build the tagged source.
 
 ```bash
-# From a clone: builds into ~/.local/bin/ and installs the bundled skill (safe to rerun)
-./install.sh
+# Install the binary and bundled skill from the release source
+git clone --branch v0.6.6 --depth 1 https://github.com/agent-sh/agent-workspace-linux
+(cd agent-workspace-linux && ./install.sh)
 
-# npm: downloads the prebuilt binary from the matching release and checks its sha256
-npm install -g @agent-sh/agent-workspace-linux
-
-# cargo: builds from git and installs only the binary (add --tag v0.6.3 to pin)
-cargo install --git https://github.com/agent-sh/agent-workspace-linux
+# Or install just the binary with Cargo
+cargo install --locked --git https://github.com/agent-sh/agent-workspace-linux --tag v0.6.6 agent-workspace-linux
 ```
 
 Prebuilt `x86_64` and `aarch64` binaries with `.sha256` sidecars are on [GitHub Releases](https://github.com/agent-sh/agent-workspace-linux/releases/latest). Verify with `sha256sum -c`, `chmod +x`, and put the binary on your `PATH`.
