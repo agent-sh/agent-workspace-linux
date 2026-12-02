@@ -2,6 +2,8 @@
 """Exercise collection and live work through the workspace CLI on private X11."""
 
 import ctypes
+import concurrent.futures
+from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
@@ -217,6 +219,128 @@ def smoke(binary, backend, cases):
             finally:
                 os.close(descriptor)
 
+        @contextmanager
+        def report_socket(name, status):
+            app = cli("run", name, "--tail-bytes", "8", "--", sys.executable,
+                      "-c", "print('A' * 1048576)")["app_id"]
+            request = {"method": "read_app_log", "app_id": app, "stream": "stdout", "tail_bytes": 1048577}
+            with socket.socket(socket.AF_UNIX) as peer:
+                peer.settimeout(5)
+                peer.connect(status["socket_path"])
+                peer.sendall(json.dumps(request).encode() + b"\n")
+                assert select.select([peer], [], [], 3)[0], "report did not begin delivery"
+                yield peer
+
+        def slow_reader(name, status):
+            with report_socket(name, status) as peer:
+                def delayed_read():
+                    time.sleep(1.5)
+                    with peer.makefile("rb") as reader:
+                        return json.loads(reader.readline())
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                    reply = executor.submit(delayed_read)
+                    start = time.monotonic()
+                    assert cli("status", name)["ready"]
+                    elapsed = time.monotonic() - start
+                    assert len(reply.result(timeout=5)["app_log"]["content"]) == 1048577
+                    assert elapsed < 1.5, "status waited for the other caller to read its report"
+
+        def slow_reader_stop(name, status):
+            with report_socket(name, status) as peer:
+                # Even if this caller cannot consume its complete report, a
+                # second, ordinary CLI caller receives its stop acknowledgment.
+                finish = threading.Timer(2, peer.close)
+                finish.start()
+                try:
+                    assert cli("stop", name)["ok"]
+                    assert finish.is_alive(), "stop waited for the other caller's report"
+                    assert not cli("manifest", name)["manifest"]["ready"]
+                finally:
+                    finish.cancel()
+                    finish.join()
+
+        def slow_reader_expiry(name, status):
+            with report_socket(name, status):
+                manifest = Path(status["runtime_dir"]) / "workspace.json"
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline and json.loads(manifest.read_text())["ready"]:
+                    time.sleep(0.1)
+                assert not json.loads(manifest.read_text())["ready"], "idle shutdown waited for report delivery"
+                check_state(name, False, 3)
+
+        def queued_frame(name, status):
+            app = cli("launch", name, "--", "sleep", "3")["apps"][0]["id"]
+            with socket.socket(socket.AF_UNIX) as peer:
+                peer.settimeout(5)
+                peer.connect(status["socket_path"])
+                peer.sendall(b'{"method":')
+                assert cli("status", name)["ready"]
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                    waiter = executor.submit(cli, "wait-app", name, "--timeout-ms", "5000", app)
+                    time.sleep(0.15)
+                    peer.sendall(b'"status"}\n')
+                    assert waiter.result(timeout=6)["ok"]
+                    with peer.makefile("rb") as reader:
+                        assert json.loads(reader.readline())["ok"], "timely frame was discarded during wait-app"
+
+        def display_pause(name, status):
+            # This private Xvfb is created by check_case. Always resume it.
+            pid = status["x_server_pid"]
+            command = Path("/proc", str(pid), "cmdline").read_bytes().split(b"\0")
+            assert os.fsencode(status["xauthority_path"]) in command and Path(os.fsdecode(command[0])).name == "Xvfb"
+            descriptor = os.pidfd_open(pid)
+            def resume_display():
+                with suppress(ProcessLookupError):
+                    signal.pidfd_send_signal(descriptor, signal.SIGCONT)
+
+            resume = threading.Timer(5, resume_display)
+            probe = None
+            try:
+                signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
+                resume.start()
+                daemon = status["daemon_pid"]
+                children = Path(f"/proc/{daemon}/task/{daemon}/children")
+                end = time.monotonic() + 2.5
+                while probe is None and time.monotonic() < end:
+                    for child in children.read_text().split():
+                        with suppress(FileNotFoundError, ProcessLookupError):
+                            arguments = Path("/proc", child, "cmdline").read_bytes().split(b"\0")
+                            if arguments[1:3] == [b"__xtest", b"has-clients"]:
+                                probe = os.pidfd_open(int(child))
+                                probe_stat = Path("/proc", child, "stat")
+                                break
+                    if probe is None:
+                        time.sleep(0.05)
+                assert probe is not None, "daemon did not start its X11 liveness helper"
+                assert select.select([probe], [], [], 2)[0], "X11 liveness helper outlived its deadline"
+                assert cli("status", name)["ready"]
+                assert not probe_stat.exists(), "timed-out helper was not reaped"
+                assert resume.is_alive(), "status was blocked until the display recovered"
+            finally:
+                resume.cancel()
+                resume.join()
+                resume_display()
+                if probe is not None:
+                    os.close(probe)
+                os.close(descriptor)
+            check_state(name, False, 5)
+
+        def invalid_timeout(name, _):
+            key = "AGENT_WORKSPACE_EMPTY_TIMEOUT_SECONDS"
+            accepted = []
+            for index, value in enumerate(("off", "2h", "-1", "")):
+                candidate = f"{name}-{index}"
+                result = subprocess.run(
+                    [binary, "workspace", "start", "--id", candidate, "--session", backend,
+                     "--ack-hidden-workspace", "--purpose", "Invalid timeout test"],
+                    capture_output=True, text=True, timeout=12, env=dict(environment, **{key: value}))
+                if result.returncode == 0:
+                    accepted.append(value)
+                    cli("stop", candidate)
+                else:
+                    assert key in result.stderr and "nonnegative integer" in result.stderr, result.stderr
+            assert not accepted, f"workspace started with invalid timeout values {accepted}"
+
         check_case("poll", lambda name, _: check_state(name, False, 5))
         check_case("disabled", lambda name, _: check_state(name, True, 3), timeout_seconds=0)
         check_case("child", descendant_case)
@@ -232,6 +356,12 @@ def smoke(binary, backend, cases):
         if backend == "x11":
             check_case("split-status", split_status, timeout_seconds=0)
             check_case("backend-exit", backend_exit, timeout_seconds=2)
+            check_case("slow-reader", slow_reader, timeout_seconds=0)
+            check_case("slow-stop", slow_reader_stop, timeout_seconds=0)
+            check_case("report-expiry", slow_reader_expiry)
+            check_case("queued-frame", queued_frame)
+            check_case("display-pause", display_pause)
+            check_case("invalid-timeout", invalid_timeout, timeout_seconds=0)
             fixture = Path(__file__).parent / "fixtures" / "shift_realtime.c"
             subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
                             str(fixture), "-o", str(clock_library)], timeout=15, check=True)

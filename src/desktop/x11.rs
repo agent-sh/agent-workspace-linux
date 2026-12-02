@@ -19,13 +19,36 @@ pub(crate) struct X11DesktopControl<'a> {
     status: &'a WorkspaceStatus,
 }
 
-pub(crate) fn has_client_windows(status: &WorkspaceStatus) -> Result<bool> {
+pub(crate) fn has_client_windows(
+    status: &WorkspaceStatus,
+    timeout: std::time::Duration,
+) -> Result<bool> {
     let manager = status
         .window_manager_pid
         .context("missing X11 window manager PID")?;
-    let output = workspace_command(status, daemon_executable_path()?)
+    let mut child = workspace_command(status, daemon_executable_path()?)
         .args(["__xtest", "has-clients", &manager.to_string()])
-        .output()?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Err(error) = crate::session::private::wait_for(
+        timeout,
+        || Ok(child.try_wait()?.is_some()),
+        "X11 client liveness",
+    ) {
+        // The helper is our unreaped direct child. Terminate only that probe.
+        child.kill().or_else(|e| {
+            if e.raw_os_error() == Some(libc::ESRCH) {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })?;
+        child.wait()?;
+        return Err(error);
+    }
+    let output = child.wait_with_output()?;
     output_text(output, "X11 client liveness")?
         .trim()
         .parse()
