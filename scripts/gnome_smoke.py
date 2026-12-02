@@ -290,14 +290,49 @@ try:
     ws(id, 'type', '?')
     wait(lambda: json.loads((project / 'entry.json').read_text())['text'] == 'Eé?ntry café שלום 😀!',
          'consecutive XWayland edits at the beginning and middle of a GTK field')
-    ws(id, 'key', 'ctrl+End')
-    ws(id, 'type', 's' * 500)
+    ws(id, 'key', 'ctrl+a')
+    ws(id, 'type', 'E' + 's' * 1800)
     ws(id, 'key', 'ctrl+Home')
     ws(id, 'key', 'Right')
-    ws(id, 'type', 'a' * 300)
+    ws(id, 'type', 'a' * 1200)
+    wait(lambda: json.loads((project / 'entry.json').read_text())['caret'] == 1201,
+         'GTK caret after a long insertion inside an existing field')
     ws(id, 'type', '!')
-    wait(lambda: json.loads((project / 'entry.json').read_text())['text'] == 'E' + 'a' * 300 + '!é?ntry café שלום 😀!' + 's' * 500,
+    wait(lambda: json.loads((project / 'entry.json').read_text())['text'] == 'E' + 'a' * 1200 + '!' + 's' * 1800,
          'caret after bulk insertion inside a GTK field')
+    ws(id, 'key', 'ctrl+a')
+    ws(id, 'type', '\u0301z')
+    ws(id, 'key', 'ctrl+Home')
+    ws(id, 'type', 'e')
+    wait(lambda: json.loads((project / 'entry.json').read_text())['caret'] == 1,
+         'GTK insertion point between a base character and an existing combining mark')
+    ws(id, 'type', 'x')
+    wait(lambda: json.loads((project / 'entry.json').read_text())['text'] == 'ex\u0301z',
+         'follow-up edit at the verified combining-character insertion point')
+    ws(id, 'key', 'ctrl+Home')
+    ws(id, 'key', 'Insert')
+    ws(id, 'type', 'w')
+    wait(lambda: json.loads((project / 'entry.json').read_text())['text'] == 'wex\u0301z',
+         'workspace insertion preserves the suffix in GTK overwrite mode')
+    ws(id, 'key', 'Insert')
+    if not json.loads((project / 'entry.json').read_text())['accessible_caret_setter']:
+        limited_file = project / 'limited.json'
+        limited = ws(id, 'launch', '--wait-window', '--window-timeout-ms', 10000, '--',
+            'env', 'GDK_BACKEND=x11', 'GTK_IM_MODULE=simple', 'GNOME_FIXTURE_ENTRY_ROLE=search-box',
+            'GNOME_FIXTURE_MAX_LENGTH=6', 'GNOME_FIXTURE_APP_ID=org.agent_sh.GnomeLimitedFixture',
+            'python3', '/opt/gnome-probe/gnome_fixture.py', str(limited_file))
+        ws(id, 'focus-window', limited['windows'][0]['id'])
+        ws(id, 'type', 'Qzz')
+        for keys, first, retry in [
+            (['ctrl+Home', 'Right'], 'original text, caret and selection were restored', 'were restored'),
+            (['ctrl+a'], 'original text, caret and selection were restored', 'were restored'),
+            (['ctrl+Home', 'shift+Right'], 'Restore the original selection', 'already changed this GTK field'),
+        ]:
+            for key in keys:
+                ws(id, 'key', key)
+            command('workspace', 'type', '--id', id, 'abcdefg', expected=False, failure=first)
+            command('workspace', 'type', '--id', id, 'abcdefg', expected=False, failure=retry)
+            wait(lambda: json.loads(limited_file.read_text())['text'] == 'Qzz', 'rejected GTK insertion preserves original contents on retry')
     legacy = ws(id, 'launch', '--wait-window', '--window-timeout-ms', 10000, '--', 'xterm', '-e', 'sh', '-c', 'printf %s "$DBUS_SESSION_BUS_ADDRESS" > "$1/legacy"; exec tail -f /dev/null', 'sh', str(project))
     assert legacy['windows'], legacy
     wait(lambda: (project / 'legacy').exists() and (project / 'legacy').read_text(), 'XWayland client')
