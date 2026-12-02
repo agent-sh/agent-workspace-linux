@@ -3245,6 +3245,8 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
         format!("{}\n", std::process::id()),
     )
     .context("record workspace daemon pid")?;
+    let empty_timeout_seconds =
+        empty_workspace_timeout_seconds(env::var_os(EMPTY_WORKSPACE_TIMEOUT_ENV).as_deref())?;
     if options.session.version.is_some() && !crate::session::runtime::inside(options.session) {
         if id != options.id || session_id != options.session_id {
             bail!("versioned runtime requires normalized workspace and session ids");
@@ -3279,7 +3281,6 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
         Some("initialize missing live control state for workspace daemon".to_string()),
     )?;
 
-    let empty_timeout_seconds = empty_workspace_timeout_seconds();
     if empty_timeout_seconds != 0 {
         // This process runs a single workspace. Set the helper identity before
         // starting the backend, which may start threads and desktop services.
@@ -3376,11 +3377,11 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
     } else {
         EMPTY_WORKSPACE_CHECK_INTERVAL.min(std::time::Duration::from_secs(empty_timeout_seconds))
     };
-    let mut requests = workspace_ipc::RequestListener::new(listener, check_interval)?;
+    let requests = workspace_ipc::RequestListener::new(listener, check_interval)?;
     let mut next_check_at = std::time::Instant::now() + check_interval;
     loop {
         if let Some((stream, request)) = requests.next_until(next_check_at)? {
-            match handle_request(stream, request, &mut state) {
+            match handle_request(stream, request, &mut state, &requests) {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(error) => eprintln!("workspace IPC request failed: {error:#}"),
@@ -3390,8 +3391,8 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
         if now < next_check_at {
             continue;
         }
-        next_check_at = now + check_interval;
         let Some(children) = &children else {
+            next_check_at = now + check_interval;
             continue;
         };
         // A launched app can exit after the last client left, so its cached flag
@@ -3404,11 +3405,15 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
             || adopted_work.unwrap_or(true)
             || state.apps.iter().any(|app| app.info.running)
             || workspace_has_live_terminal(&state)
-            || workspace_has_window(&state);
+            || workspace_has_window(&state, check_interval);
+        let checked_at = Instant::now();
+        // An unresponsive display can consume the whole check interval.
+        // Give queued requests their usual dispatch time before checking again.
+        next_check_at = checked_at + check_interval;
         if empty_workspace_expired(
             &mut state.empty_since,
             in_use,
-            Instant::now(),
+            checked_at,
             Duration::from_secs(empty_timeout_seconds),
         ) {
             record_event(
@@ -4400,6 +4405,7 @@ fn handle_request(
     stream: UnixStream,
     request: IpcRequest,
     state: &mut DaemonState,
+    transport: &workspace_ipc::RequestListener,
 ) -> Result<bool> {
     refresh_apps(state)?;
 
@@ -4460,7 +4466,7 @@ fn handle_request(
                 )
             }
         };
-        return finish_ipc_response(stream, response, false);
+        return transport.respond(stream, response, false);
     }
 
     let (response, should_stop) = match request {
@@ -6716,7 +6722,7 @@ fn handle_request(
             let stopped_apps = match terminate_running_workspace_apps(state) {
                 Ok(apps) => apps,
                 Err(error) => {
-                    return finish_ipc_response(
+                    return transport.respond(
                         stream,
                         response_with_status(
                             false,
@@ -6742,30 +6748,7 @@ fn handle_request(
         }
     };
 
-    finish_ipc_response(stream, response, should_stop)
-}
-
-fn finish_ipc_response(
-    mut stream: UnixStream,
-    response: IpcResponse,
-    should_stop: bool,
-) -> Result<bool> {
-    let write_response = (|| -> Result<()> {
-        serde_json::to_writer(&mut stream, &response)
-            .context("failed to write workspace IPC response")?;
-        stream
-            .write_all(b"\n")
-            .context("failed to finish workspace IPC response")?;
-        Ok(())
-    })();
-    if let Err(error) = write_response {
-        if should_stop {
-            eprintln!("workspace IPC stop response failed after shutdown was requested: {error}");
-            return Ok(true);
-        }
-        return Err(error);
-    }
-    Ok(should_stop)
+    transport.respond(stream, response, should_stop)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9405,11 +9388,16 @@ const EMPTY_WORKSPACE_TIMEOUT_ENV: &str = "AGENT_WORKSPACE_EMPTY_TIMEOUT_SECONDS
 /// the beat must not restart on clients that ask often.
 const EMPTY_WORKSPACE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn empty_workspace_timeout_seconds() -> u64 {
-    env::var(EMPTY_WORKSPACE_TIMEOUT_ENV)
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(DEFAULT_EMPTY_WORKSPACE_TIMEOUT_SECONDS)
+fn empty_workspace_timeout_seconds(value: Option<&std::ffi::OsStr>) -> Result<u64> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_EMPTY_WORKSPACE_TIMEOUT_SECONDS);
+    };
+    value
+        .to_str()
+        .and_then(|text| text.trim().parse().ok())
+        .with_context(|| {
+            format!("{EMPTY_WORKSPACE_TIMEOUT_ENV} must be a nonnegative integer in seconds (0 disables collection)")
+        })
 }
 
 fn empty_workspace_expired(
@@ -9443,10 +9431,12 @@ fn workspace_has_live_terminal(state: &DaemonState) -> bool {
 
 /// A launcher can exit while the app it started keeps running
 /// (`sh -c 'app &'`), so a window on the display still counts as in use.
-fn workspace_has_window(state: &DaemonState) -> bool {
+fn workspace_has_window(state: &DaemonState, check_interval: Duration) -> bool {
     let status = &state.status;
     match status.session.backend {
-        SessionBackend::X11 | SessionBackend::I3 => crate::desktop::x11::has_client_windows(status),
+        SessionBackend::X11 | SessionBackend::I3 => {
+            crate::desktop::x11::has_client_windows(status, check_interval)
+        }
         _ => list_workspace_windows(status, true).map(|windows| {
             windows.iter().any(|window| {
                 !status
@@ -9468,6 +9458,33 @@ fn unix_now_millis() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unset_empty_timeout_uses_the_default() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            empty_workspace_timeout_seconds(None).unwrap(),
+            DEFAULT_EMPTY_WORKSPACE_TIMEOUT_SECONDS
+        );
+        for (value, seconds) in [("0", 0), (" 2 ", 2), ("1800", 1800)] {
+            assert_eq!(
+                empty_workspace_timeout_seconds(Some(OsStr::new(value))).unwrap(),
+                seconds
+            );
+        }
+        for bytes in [
+            b"off".as_slice(),
+            b"2h",
+            b"-1",
+            b"",
+            b"18446744073709551616",
+            b"\xff",
+        ] {
+            let error =
+                empty_workspace_timeout_seconds(Some(OsStr::from_bytes(bytes))).unwrap_err();
+            assert!(error.to_string().contains(EMPTY_WORKSPACE_TIMEOUT_ENV));
+        }
+    }
 
     #[test]
     fn collection_requires_one_uninterrupted_monotonic_interval() {
@@ -10547,7 +10564,7 @@ mod tests {
         fs::create_dir_all(&state.status.runtime_dir).expect("runtime dir");
         let listener = UnixListener::bind(&state.status.socket_path).unwrap();
         let timeout = Duration::from_secs(2);
-        let mut requests = workspace_ipc::RequestListener::new(listener, timeout).unwrap();
+        let requests = workspace_ipc::RequestListener::new(listener, timeout).unwrap();
         let mut client = UnixStream::connect(&state.status.socket_path).unwrap();
         serde_json::to_writer(&mut client, &IpcRequest::Stop).expect("stop request");
         client.write_all(b"\n").expect("stop newline");
@@ -10557,7 +10574,7 @@ mod tests {
             .next_until(Instant::now() + timeout)
             .unwrap()
             .unwrap();
-        let should_stop = handle_request(server, request, &mut state)
+        let should_stop = handle_request(server, request, &mut state, &requests)
             .expect("broken response should not cancel stop");
 
         assert!(should_stop);
@@ -10572,7 +10589,7 @@ mod tests {
         let runtime_dir = state.status.runtime_dir.clone();
         let listener = UnixListener::bind(&state.status.socket_path).unwrap();
         let timeout = Duration::from_secs(2);
-        let mut requests = workspace_ipc::RequestListener::new(listener, timeout).unwrap();
+        let requests = workspace_ipc::RequestListener::new(listener, timeout).unwrap();
         let mut client = UnixStream::connect(&state.status.socket_path).unwrap();
 
         let handler = thread::spawn(move || {
@@ -10580,7 +10597,8 @@ mod tests {
                 .next_until(Instant::now() + timeout)
                 .unwrap()
                 .unwrap();
-            let should_stop = handle_request(server, request, &mut state).expect("stop response");
+            let should_stop =
+                handle_request(server, request, &mut state, &requests).expect("stop response");
             (should_stop, state.status.ready)
         });
 

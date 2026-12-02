@@ -307,7 +307,7 @@ See [docs/permission-model.md](docs/permission-model.md) and [SECURITY.md](SECUR
 
 Managed terminal sessions end when their workspace stops, even after the terminal window has closed. Stale cleanup uses the saved launch and session identity. Verified terminal cleanup uses Linux pidfds; older kernels without `SO_PEERPIDFD` use `pidfd_open` with process, session and exact socket-argument checks. If ownership cannot be verified, stop and cleanup keep the runtime and report an error instead of signaling an unrelated process.
 
-An empty workspace stops itself. When nothing has been running in it for 30 minutes, the daemon ends and takes its display, window manager and session bus with it, so an abandoned `workspace start` does not hold memory for the rest of the day. A workspace with an app still running is never stopped this way, however idle that app is. That includes background jobs whose launcher has exited, detached managed terminals and minimized application windows. `AGENT_WORKSPACE_EMPTY_TIMEOUT_SECONDS` sets the timeout, and `0` keeps empty workspaces alive.
+An empty workspace stops itself. When nothing has been running in it for 30 minutes, the daemon ends and takes its display, window manager and session bus with it, so an abandoned `workspace start` does not hold memory for the rest of the day. A workspace with an app still running is never stopped this way, however idle that app is. That includes background jobs whose launcher has exited, detached managed terminals and minimized application windows. Set `AGENT_WORKSPACE_EMPTY_TIMEOUT_SECONDS` to a whole number of seconds to change the timeout. `0` keeps empty workspaces alive. An invalid value stops startup with an error.
 
 ## Core concepts
 
