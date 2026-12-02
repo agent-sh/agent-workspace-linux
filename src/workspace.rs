@@ -3387,9 +3387,19 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
                 ) {
                     // Something runs here: this workspace is in use.
                     (true, _) => empty_since_unix = None,
-                    // Everything that ran here has finished: start the clock.
-                    (false, None) => empty_since_unix = Some(unix_now()),
-                    (false, Some(_)) => {}
+                    // Everything that ran here has finished: start the clock,
+                    // but never earlier than the last app that stopped. A short
+                    // app can start and end between two checks.
+                    (false, previous) => {
+                        let newest_stop = state
+                            .apps
+                            .iter()
+                            .filter_map(|app| app.info.stopped_at_unix)
+                            .max()
+                            .unwrap_or(0);
+                        empty_since_unix =
+                            Some(empty_clock_start(previous, unix_now(), newest_stop));
+                    }
                 }
                 if empty_workspace_expired(unix_now(), empty_since_unix, empty_timeout_seconds) {
                     record_event(
@@ -9416,6 +9426,13 @@ fn empty_workspace_expired(now: u64, empty_since: Option<u64>, timeout_seconds: 
         && empty_since.is_some_and(|since| now.saturating_sub(since) >= timeout_seconds)
 }
 
+/// When the workspace became empty. It is never earlier than the last app that
+/// stopped: a short-lived app can start and finish between two checks, and the
+/// timeout should count from that app, not from before it.
+fn empty_clock_start(previous: Option<u64>, now: u64, newest_stop: u64) -> u64 {
+    previous.unwrap_or(now).max(newest_stop)
+}
+
 /// Sleep until a client connects or the check interval passes. A plain sleep
 /// would hold every queued request for up to the whole interval, which shows up
 /// as input lag in the viewer.
@@ -9461,6 +9478,16 @@ mod tests {
         assert!(!empty_workspace_expired(u64::MAX, Some(0), 0));
         // A clock that goes backwards must not stop anything.
         assert!(!empty_workspace_expired(10, Some(1_000), 600));
+    }
+
+    #[test]
+    fn a_short_lived_app_restarts_the_empty_clock() {
+        // First empty observation after start.
+        assert_eq!(empty_clock_start(None, 100, 0), 100);
+        // An app stopped at 90 while the clock said 80: count from the app.
+        assert_eq!(empty_clock_start(Some(80), 100, 90), 90);
+        // Nothing stopped later than the clock: keep it.
+        assert_eq!(empty_clock_start(Some(80), 100, 70), 80);
     }
 
     // 2026-10-26: a note before the error hid GNOME's scale message.
