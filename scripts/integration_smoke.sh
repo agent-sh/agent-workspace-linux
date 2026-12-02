@@ -17,6 +17,8 @@ need xmessage
 
 cargo build --manifest-path "$ROOT_DIR/Cargo.toml" >/dev/null
 
+AGENT_WORKSPACE_BIN="$BIN" python3 "$ROOT_DIR/scripts/empty_workspace_smoke.py"
+
 if command -v node >/dev/null 2>&1; then
   echo "== mcp permissions smoke =="
   AGENT_WORKSPACE_BIN="$BIN" node "$ROOT_DIR/scripts/mcp_permissions_smoke.js"
