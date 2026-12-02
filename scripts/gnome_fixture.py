@@ -35,6 +35,12 @@ def activate(app):
         entry = Gtk.Entry()
     if os.environ.get('GNOME_FIXTURE_MAX_LENGTH'):
         entry.set_max_length(int(os.environ['GNOME_FIXTURE_MAX_LENGTH']))
+    rejected = os.environ.get('GNOME_FIXTURE_REJECT_TEXT')
+    if rejected:
+        def filter_input(editable, text, _length, _position):
+            if text == rejected:
+                editable.stop_emission_by_name('insert-text')
+        entry.connect('insert-text', filter_input)
     entry.set_placeholder_text('Native text input')
     def activated(_):
         state['activations'] += 1

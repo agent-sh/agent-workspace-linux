@@ -26,6 +26,8 @@ static INCOMPLETE_GTK_EDITS: LazyLock<Mutex<HashMap<FieldId, [u8; 32]>>> =
 const ROLE_PASSWORD_TEXT: u32 = 40;
 const ROLE_TEXT: u32 = 61;
 const ROLE_ENTRY: u32 = 79;
+const GTK_EDIT_RESTORED: &str =
+    "GTK did not accept the complete insertion. The original text, caret and selection were restored.";
 
 // Older GtkAccessibleText exposes CaretOffset but cannot set it. Check
 // before editing, while preserving the existing selection and its direction.
@@ -55,6 +57,13 @@ struct GtkField<'a, 'bus> {
     runtime: &'a std::path::Path,
     compositor: u32,
     window_id: &'a str,
+}
+
+struct GtkOverwrite<'a> {
+    prefix: &'a str,
+    anchor: char,
+    unit: &'a str,
+    tail: &'a str,
 }
 
 impl GtkField<'_, '_> {
@@ -97,6 +106,87 @@ impl GtkField<'_, '_> {
         Ok(())
     }
 
+    fn require_state(&self, text: &str, caret: i32) -> Result<()> {
+        self.check_focus()?;
+        if self.contents()? != text
+            || self.target.get_property::<i32>("CaretOffset")? != caret
+            || self.target.call::<_, _, i32>("GetNSelections", &())? != 0
+        {
+            bail!("GTK text or selection changed during insertion");
+        }
+        Ok(())
+    }
+
+    fn insert_at(&self, caret: i32, text: &str) -> Result<bool> {
+        Ok(self
+            .editable
+            .call("InsertText", &(caret, text, i32::try_from(text.len())?))?)
+    }
+
+    fn select_all(&self, text: &str, end: i32, backwards: bool) -> Result<()> {
+        let strokes = if backwards {
+            [("ctrl+End", 0), ("ctrl+shift+Home", end)]
+        } else {
+            [("ctrl+Home", 0), ("ctrl+shift+End", 0)]
+        };
+        for (key, caret) in strokes {
+            self.require_state(text, caret)?;
+            let keys = super::super::input_keys::keysyms(key)?;
+            super::call(
+                self.runtime,
+                self.compositor,
+                serde_json::json!({"op":"keys","focus":self.window_id,"keys":keys}),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn restore_overwritten(
+        &self,
+        change: &GtkOverwrite<'_>,
+        observed: &str,
+        caret: i32,
+    ) -> Result<()> {
+        self.require_state(observed, caret)?;
+        // GTK may acknowledge InsertText even when its maximum length
+        // admits only a prefix of the original logical character.
+        let _ = self.insert_at(caret, change.unit);
+        let actual = self.contents()?;
+        let restored = actual
+            .strip_prefix(change.prefix)
+            .and_then(|text| text.strip_prefix(change.anchor))
+            .and_then(|text| text.strip_suffix(change.tail))
+            .context("GTK changed the field while restoring the overwritten character")?;
+        let missing = change
+            .unit
+            .strip_prefix(restored)
+            .context("GTK returned unexpected text while restoring the overwritten character")?;
+        self.require_state(&actual, caret)?;
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        // Remove exactly our anchor to free its slot. Keep the original
+        // scalars GTK already accepted and insert the rest after them.
+        let start = caret - 1;
+        let _ = self
+            .editable
+            .call::<_, _, bool>("DeleteText", &(start, caret));
+        self.require_state(
+            &format!("{}{restored}{}", change.prefix, change.tail),
+            start,
+        )?;
+        let position = start
+            .checked_add(i32::try_from(restored.chars().count())?)
+            .context("GTK text offset overflow")?;
+        let _ = self.insert_at(position, missing);
+        self.require_state(
+            &format!("{}{}{}", change.prefix, change.unit, change.tail),
+            start,
+        )?;
+        bail!(GTK_EDIT_RESTORED);
+    }
+
     fn check_edit(
         &self,
         before: &str,
@@ -104,7 +194,7 @@ impl GtkField<'_, '_> {
         caret: i32,
         delivery: Result<()>,
         wait_for_client: bool,
-        mut overwritten: Option<(String, String)>,
+        overwritten: Option<GtkOverwrite<'_>>,
     ) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -119,18 +209,21 @@ impl GtkField<'_, '_> {
             // A native character replaces the next logical character in
             // GTK overwrite mode. Put that exact original text back at the
             // caret to preserve the workspace's insertion semantics.
-            if let Some((_, missing)) =
-                overwritten.take_if(|(state, _)| actual_caret == caret && *state == actual)
-            {
-                self.check_focus()?;
-                let accepted: bool = self.editable.call(
-                    "InsertText",
-                    &(caret, &missing, i32::try_from(missing.len())?),
-                )?;
-                if !accepted {
-                    bail!("GTK rejected restoration of the overwritten character");
+            if let Some(change) = &overwritten {
+                let tail = actual.strip_prefix(change.prefix);
+                if actual_caret == caret
+                    && tail.and_then(|text| text.strip_prefix(change.anchor)) == Some(change.tail)
+                {
+                    return self.restore_overwritten(change, &actual, caret);
                 }
-                continue;
+                if actual_caret == caret - 1 && tail == Some(change.tail) {
+                    // The widget deleted the original unit and filtered the
+                    // native character. No anchor occupies the freed slot.
+                    self.require_state(&actual, actual_caret)?;
+                    let _ = self.insert_at(actual_caret, change.unit);
+                    self.require_state(before, actual_caret)?;
+                    bail!(GTK_EDIT_RESTORED);
+                }
             }
             if !wait_for_client || Instant::now() >= deadline {
                 if actual != before {
@@ -149,6 +242,7 @@ impl GtkField<'_, '_> {
     fn deliver(
         &self,
         original: &str,
+        original_state: [u8; 32],
         prefix: &str,
         start: i32,
         suffix: &str,
@@ -164,30 +258,35 @@ impl GtkField<'_, '_> {
         let overwritten = if !suffix.is_empty() && original.len() == prefix.len() + suffix.len() {
             // AT-SPI character granularity comes from this field's own Pango
             // layout. Its next legal cursor position can span several scalars.
-            let unit: zbus::Result<(String, i32, i32)> =
-                self.target.call("GetStringAtOffset", &(start, 0u32));
-            if let Some((_, _, to)) = unit
-                .ok()
-                .filter(|(_, from, to)| *from <= start && *to > start)
-            {
-                let missing: String = self.target.call("GetText", &(start, to))?;
-                suffix
-                    .strip_prefix(&missing)
-                    .filter(|_| !missing.is_empty())
-                    .map(|remaining| (format!("{prefix}{last}{remaining}"), missing.clone()))
-            } else {
-                None
+            let (_, from, to): (String, i32, i32) =
+                self.target.call("GetStringAtOffset", &(start, 0u32))?;
+            if from > start || to <= start {
+                bail!("GTK did not identify the character at the insertion point");
             }
+            let unit: String = self.target.call("GetText", &(start, to))?;
+            let tail = suffix
+                .strip_prefix(&unit)
+                .filter(|_| !unit.is_empty())
+                .context("GTK text changed before insertion")?;
+            Some(GtkOverwrite {
+                prefix,
+                anchor: last,
+                unit: &suffix[..unit.len()],
+                tail,
+            })
         } else {
             None
         };
         self.check_focus()?;
+        if self.edit_digest(text, &self.contents()?)? != original_state {
+            bail!("GTK text or selection changed before insertion");
+        }
         let sent = super::call(self.runtime, self.compositor, serde_json::json!({"op":"gtk-character", "focus":self.window_id, "codepoint":u32::from(last)})).map(|_| ());
         self.check_edit(original, &anchor, anchor_caret, sent, true, overwritten)?;
         if run.is_empty() {
             return Ok(());
         }
-        self.check_focus()
+        self.require_state(&anchor, anchor_caret)
             .context("GTK committed the last character. Verify the field before retrying")?;
         let inserted: zbus::Result<bool> = self
             .editable
@@ -219,30 +318,28 @@ impl GtkField<'_, '_> {
         start: i32,
         wanted: &str,
         observed: &str,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let Some(added) = observed
             .strip_prefix(prefix)
             .and_then(|tail| tail.strip_suffix(suffix))
         else {
-            return Ok(false);
+            return Ok(());
         };
         let Some(last) = wanted.chars().next_back() else {
-            return Ok(false);
+            return Ok(());
         };
         let Some(run) = added.strip_suffix(last) else {
-            return Ok(false);
+            return Ok(());
         };
         if !wanted[..wanted.len() - last.len_utf8()].starts_with(run) {
-            return Ok(false);
+            return Ok(());
         }
         let end = start
             .checked_add(i32::try_from(added.chars().count())?)
             .context("GTK text offset overflow")?;
-        self.check_focus()?;
-        if self.target.get_property::<i32>("CaretOffset")? != end || self.contents()? != observed {
-            return Ok(false);
-        }
-        Ok(self.editable.call("DeleteText", &(start, end))?)
+        self.require_state(observed, end)?;
+        let _: bool = self.editable.call("DeleteText", &(start, end))?;
+        Ok(())
     }
 
     fn insert(&self, start: i32, end: i32, suffix: &str, text: &str) -> Result<()> {
@@ -264,50 +361,29 @@ impl GtkField<'_, '_> {
             .and_then(|rest| rest.strip_suffix(suffix))
             .context("legacy GTK field changed before insertion")?;
         let original_caret: i32 = self.target.get_property("CaretOffset")?;
-        let Err(error) = self.deliver(&original, &prefix, start, suffix, text) else {
+        let Err(error) = self.deliver(&original, original_state, &prefix, start, suffix, text)
+        else {
             incomplete.remove(&id);
             return Ok(());
         };
         let mut observed = self
             .contents()
             .context("GTK delivery outcome is unverified. Inspect the field before retrying")?;
-        if observed != original
-            && self
-                .remove_partial(&prefix, suffix, start, text, &observed)
-                .unwrap_or(false)
-        {
-            if start != end && self.contents()? == format!("{prefix}{suffix}") {
-                let _ = self.editable.call::<_, _, bool>(
-                    "InsertText",
-                    &(start, selected, i32::try_from(selected.len())?),
-                );
-                if prefix.is_empty() && suffix.is_empty() && self.contents()? == original {
+        if observed != original {
+            let cleared = format!("{prefix}{suffix}");
+            if observed != cleared {
+                let _ = self.remove_partial(&prefix, suffix, start, text, &observed);
+            }
+            if start != end && self.require_state(&cleared, start).is_ok() {
+                let _ = self.insert_at(start, selected);
+                if prefix.is_empty() && suffix.is_empty() {
                     // GTK can restore a whole-field selection in either direction.
-                    let keys = if original_caret == start {
-                        ["ctrl+End", "ctrl+shift+Home"]
-                    } else {
-                        ["ctrl+Home", "ctrl+shift+End"]
-                    };
-                    for key in keys {
-                        if self.check_focus().is_err() {
-                            break;
-                        }
-                        let keys = super::super::input_keys::keysyms(key)?;
-                        if super::call(
-                            self.runtime,
-                            self.compositor,
-                            serde_json::json!({"op":"keys","focus":self.window_id,"keys":keys}),
-                        )
-                        .is_err()
-                        {
-                            break;
-                        }
-                    }
+                    let _ = self.select_all(&original, end, original_caret == start);
                 }
             }
             observed = self.contents()?;
             if self.edit_digest(text, &observed)? == original_state {
-                bail!("GTK did not accept the complete insertion. The original text, caret and selection were restored.");
+                bail!(GTK_EDIT_RESTORED);
             }
         }
         let observed_state = self.edit_digest(text, &observed)?;
