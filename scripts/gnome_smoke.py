@@ -71,12 +71,24 @@ def save_logs(runtime, id):
 
 
 assert 'DISPLAY' not in os.environ and 'WAYLAND_DISPLAY' not in os.environ
-assert not Path('/dev/dri').exists() and not Path('/dev/input').exists()
-Path('/tmp/.X11-unix').mkdir(mode=0o1777, exist_ok=True)
+assert not Path('/dev/input').exists()
+render_node = os.environ.get('GNOME_PROBE_RENDER_NODE')
+if render_node:
+    assert list(Path('/dev/dri').iterdir()) == [Path(render_node)]
+    assert os.access(render_node, os.R_OK | os.W_OK)
+else:
+    assert not Path('/dev/dri').exists()
+shell_version = subprocess.check_output(['gnome-shell', '--version'], text=True).strip().split()[-1]
+x11_socket_dir = Path('/tmp') / '.X11-unix'
+x11_socket_dir.mkdir(exist_ok=True)
+x11_socket_dir.chmod(0o1777)
 assert command('doctor')['ready_for_gnome_workspace']
-command('workspace', 'start', '--id', 'gnome-invalid-scale', '--ack-hidden-workspace',
-    '--session', 'gnome', '--scale', 1.5, '--width', 960, '--height', 720, expected=False,
-    failure='GNOME monitor does not support scale 1.5')
+try:
+    command('workspace', 'start', '--id', 'gnome-invalid-scale', '--ack-hidden-workspace',
+        '--session', 'gnome', '--scale', 1.5, '--width', 960, '--height', 720, expected=False,
+        failure='GNOME monitor does not support scale 1.5')
+finally:
+    save_logs(Path(os.environ['XDG_RUNTIME_DIR']) / 'agent-workspace-linux' / 'gnome-invalid-scale', 'gnome-invalid-scale')
 wait(lambda: 'gnome-shell' not in subprocess.check_output(['ps', '-eo', 'comm='], text=True).splitlines(),
     'failed startup compositor cleanup')
 for scale in (1, 1.5):
@@ -104,6 +116,7 @@ for scale in (1, 1.5):
         assert status['session']['backend'] == 'gnome' and status['session'].get('scale', 1) == scale
         config = json.loads((runtime / 'output-config.json').read_text())
         assert config['scale'] == scale and config['width'] == 1200 and config['height'] == 900
+        assert config['shell_version'] == shell_version and config['hardware_accelerated'] == bool(render_node), config
         assert not config['has_run_dialog'] and not config['has_overview']
         env = {v['name']: v['value'] for v in ws(id, 'env')['environment']['variables']}
         bus_env = dict(os.environ, **env)
@@ -270,6 +283,21 @@ try:
     wait(lambda:(project/'entry.json').exists() and json.loads((project/'entry.json').read_text())['role']=='search-box','entry-role fixture')
     ws(id,'type','Entry café שלום 😀')
     wait(lambda:json.loads((project/'entry.json').read_text())['text']=='Entry café שלום 😀','AT-SPI entry role insertion')
+    ws(id, 'type', '!')
+    ws(id, 'key', 'ctrl+Home')
+    ws(id, 'key', 'Right')
+    ws(id, 'type', 'é')
+    ws(id, 'type', '?')
+    wait(lambda: json.loads((project / 'entry.json').read_text())['text'] == 'Eé?ntry café שלום 😀!',
+         'consecutive XWayland edits at the beginning and middle of a GTK field')
+    ws(id, 'key', 'ctrl+End')
+    ws(id, 'type', 's' * 500)
+    ws(id, 'key', 'ctrl+Home')
+    ws(id, 'key', 'Right')
+    ws(id, 'type', 'a' * 300)
+    ws(id, 'type', '!')
+    wait(lambda: json.loads((project / 'entry.json').read_text())['text'] == 'E' + 'a' * 300 + '!é?ntry café שלום 😀!' + 's' * 500,
+         'caret after bulk insertion inside a GTK field')
     legacy = ws(id, 'launch', '--wait-window', '--window-timeout-ms', 10000, '--', 'xterm', '-e', 'sh', '-c', 'printf %s "$DBUS_SESSION_BUS_ADDRESS" > "$1/legacy"; exec tail -f /dev/null', 'sh', str(project))
     assert legacy['windows'], legacy
     wait(lambda: (project / 'legacy').exists() and (project / 'legacy').read_text(), 'XWayland client')

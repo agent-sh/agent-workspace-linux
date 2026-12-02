@@ -20,6 +20,61 @@ const ROLE_PASSWORD_TEXT: u32 = 40;
 const ROLE_TEXT: u32 = 61;
 const ROLE_ENTRY: u32 = 79;
 
+// GTK's older AccessibleText implementation exposes CaretOffset but
+// rejects SetCaretOffset. Use the focused field's normal cursor keys and
+// verify every position, including when bidirectional text reverses them.
+fn set_caret(
+    target: &Proxy<'_>,
+    toolkit: &str,
+    current: i32,
+    wanted: i32,
+    suffix: &str,
+    mut key: impl FnMut(&str, u32) -> Result<i32>,
+) -> Result<()> {
+    match target.call("SetCaretOffset", &(wanted,)) {
+        Ok(true) => return Ok(()),
+        Ok(false) => bail!("legacy field inserted text but rejected caret update"),
+        Err(zbus::Error::MethodError(name, _, _))
+            if toolkit.eq_ignore_ascii_case("gtk")
+                && name.as_str() == "org.freedesktop.DBus.Error.NotSupported" => {}
+        Err(error) => return Err(error).context("legacy SetCaretOffset"),
+    }
+    let (mut position, directions) = if suffix.chars().count() < current.abs_diff(wanted) as usize {
+        (key("ctrl+End", 1)?, ["Left", "Right"])
+    } else if current > wanted {
+        (current, ["Left", "Right"])
+    } else {
+        (current, ["Right", "Left"])
+    };
+    // Ordinary text advances one offset per key. Submit that distance in
+    // one turn, then resolve any grapheme or bidi difference by readback.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let distance = position.abs_diff(wanted);
+    if distance > 1 {
+        position = key(directions[0], distance)?;
+        // XWayland can still be delivering the batch while AT-SPI already
+        // reports its first few positions. Let the client drain those events.
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(30));
+            let next = target.get_property("CaretOffset")?;
+            if next == position {
+                break;
+            }
+            position = next;
+        }
+    }
+    for direction in directions {
+        let mut visited = HashSet::new();
+        while position != wanted && visited.insert(position) && Instant::now() < deadline {
+            position = key(direction, 1)?;
+        }
+        if position == wanted {
+            return Ok(());
+        }
+    }
+    bail!("legacy GTK field inserted text but could not place the caret at {wanted}");
+}
+
 pub(super) fn insert(
     status: &WorkspaceStatus,
     compositor: u32,
@@ -179,14 +234,32 @@ pub(super) fn insert(
                                 .context("legacy trailing text readback")?;
                             if trailing == suffix {
                                 if caret != current {
-                                    let moved: bool = target
-                                        .call("SetCaretOffset", &(caret,))
-                                        .context("legacy SetCaretOffset")?;
-                                    if !moved {
-                                        bail!(
-                                            "legacy field inserted text but rejected caret update"
-                                        );
-                                    }
+                                    set_caret(
+                                        &target,
+                                        &toolkit,
+                                        current,
+                                        caret,
+                                        &suffix,
+                                        |key, repeat| {
+                                            let state: Vec<u32> =
+                                                accessible.call("GetState", &())?;
+                                            if state
+                                                .first()
+                                                .is_none_or(|bits| bits & (1 << 12) == 0)
+                                            {
+                                                bail!(
+                                                    "legacy text focus changed before caret update"
+                                                );
+                                            }
+                                            let keys = super::super::input_keys::keysyms(key)?;
+                                            super::call(
+                                                &status.runtime_dir,
+                                                compositor,
+                                                serde_json::json!({"op":"keys", "focus":window_id, "keys":keys, "repeat":repeat}),
+                                            )?;
+                                            Ok(target.get_property("CaretOffset")?)
+                                        },
+                                    )?;
                                 }
                                 return Ok(());
                             }

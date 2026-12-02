@@ -1,4 +1,5 @@
-FROM ubuntu:26.04
+ARG BASE_IMAGE=ubuntu:26.04
+FROM ${BASE_IMAGE}
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gnome-shell gnome-shell-common gsettings-desktop-schemas dbus dbus-x11 \

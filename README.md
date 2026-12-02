@@ -146,7 +146,7 @@ The selected runtime supplies system programs and libraries. Your home directory
 | **X11** (default) | `x11` | Xvfb + Openbox | 1 | none |
 | **i3** | `i3` | Xvfb + i3 | 1 | none |
 | **KWin** | `kwin` | KWin 6.6+ virtual Wayland compositor | fractional | render node |
-| **GNOME** | `gnome` | GNOME 46 in a prepared runtime, or host Shell 48+ with Mutter | fractional | render node, otherwise software |
+| **GNOME** | `gnome` | GNOME 46 in a prepared runtime, or host Shell 48 through 51 with Mutter | fractional | optional render node on host, software in prepared runtime |
 | **Hyprland** | `hyprland` | Hyprland 0.53 on a private KWin renderer | fractional | render node |
 | **COSMIC** | `cosmic` | `cosmic-comp` under a headless Weston parent | fractional | none |
 
@@ -212,7 +212,7 @@ KWin runs as a native Wayland virtual compositor, with no Xvfb underneath. Each 
 
 <br>
 
-GNOME Shell and Mutter run with a private headless output, or a prepared runtime, and take a DRM render node when this user can open one; without it they fall back to software rendering. No parent compositor or host display is involved.
+GNOME Shell and Mutter run on a private headless output. Host Shell 48 through 51 can use an accessible DRM render node and use software rendering without one. The prepared GNOME 46 runtime uses software rendering. On distributions that use Glycin for PNG encoding, bubblewrap needs permission to create a user namespace for screenshots.
 
 ```bash
 agent-workspace-linux workspace start --ack-hidden-workspace \
@@ -350,7 +350,7 @@ Each native backend has a disposable Ubuntu 26.04 acceptance probe. Build the bi
 
 | Script | What it checks |
 |---|---|
-| `scripts/gnome_probe.sh` | Real GTK input at 100% and 150%, clipboard, window operations, physical screenshot sizes, MCP and viewer IPC, private-bus restrictions, managed terminal cleanup, native and XWayland apps. No host display, input device, system bus or GPU. Override `GNOME_PROBE_BIN` and `GNOME_PROBE_ARTIFACT_DIR`. |
+| `scripts/gnome_probe.sh` | Real GTK input at 100% and 150%, clipboard, window operations, physical screenshot sizes, MCP and viewer IPC, private-bus restrictions, managed terminal cleanup, native and XWayland apps. Verifies Mutter's renderer with software by default. Set `GNOME_PROBE_RENDER_NODE` to one device for hardware acceleration. `GNOME_PROBE_BASE_IMAGE` selects the distribution, and `GNOME_PROBE_BIN` and `GNOME_PROBE_ARTIFACT_DIR` select the binary and output directory. |
 | `scripts/kwin_probe.sh` | Actual 100% and 150% scaling, native Qt input and capture, GTK/Qt button presses, releases and activation through CLI/MCP, drag and wheel delivery, MCP startup, viewer frames, denied desktop-service activation, a managed terminal. One DRM render node, no host display, input device or session runtime. |
 | `scripts/kwin_cul_probe.sh` | computer-use-linux against the same KWin desktop: AT-SPI activation, global logical-coordinate clicks and client-local element fallback on a Qt window at 150%. Set `KWIN_PROBE_BIN` and `COMPUTER_USE_LINUX_BIN`. |
 | `scripts/hyprland_probe.sh` | See [the Hyprland guide](docs/hyprland.md). |
