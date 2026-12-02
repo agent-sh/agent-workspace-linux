@@ -309,6 +309,8 @@ Managed terminal sessions end when their workspace stops, even after the termina
 
 An empty workspace stops itself. When nothing has been running in it for 30 minutes, the daemon ends and takes its display, window manager and session bus with it, so an abandoned `workspace start` does not hold memory for the rest of the day. A workspace with an app still running is never stopped this way, however idle that app is. That includes background jobs whose launcher has exited, detached managed terminals and minimized application windows. Set `AGENT_WORKSPACE_EMPTY_TIMEOUT_SECONDS` to a whole number of seconds to change the timeout. `0` keeps empty workspaces alive. An invalid value stops startup with an error.
 
+A stopped workspace keeps its runtime directory, so its logs, events and last screenshot stay readable afterwards, and the folder leaves on its own only when the runtime directory is cleaned on reboot. Pass `--clean-after SECONDS` to `workspace start` or `workspace open-profile` to remove that directory after the workspace stops, without pressing anything: `0` removes it as soon as the workspace stops, and `-1`, the default, keeps it. A workspace that was started again before the delay ends is left alone.
+
 ## Core concepts
 
 | Concept | What it is |
