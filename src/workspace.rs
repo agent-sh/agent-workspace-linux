@@ -3351,6 +3351,15 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
         .context("failed to make the workspace socket non-blocking")?;
     let empty_timeout_seconds = empty_workspace_timeout_seconds();
     let mut empty_since_unix = Some(unix_now());
+    // The check keeps its own beat. Tying it to client silence would let a
+    // client that asks often enough keep an empty workspace alive for ever. A
+    // short timeout also gets a shorter beat, so it still fires on time.
+    let check_interval = if empty_timeout_seconds == 0 {
+        EMPTY_WORKSPACE_CHECK_INTERVAL
+    } else {
+        EMPTY_WORKSPACE_CHECK_INTERVAL.min(std::time::Duration::from_secs(empty_timeout_seconds))
+    };
+    let mut next_check_at = std::time::Instant::now() + check_interval;
     loop {
         match listener.accept() {
             Ok((stream, _addr)) => {
@@ -3377,12 +3386,13 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
                 continue;
             }
         }
-        // Probe only when nothing arrives for a whole interval. Counting windows
-        // and terminals means spawning helpers on the display, so it must never
-        // sit in front of a client's next click or key.
-        if !wait_for_workspace_request(&listener, std::time::Duration::from_secs(1))? {
+        let now = std::time::Instant::now();
+        if now < next_check_at {
+            // Answer the next request at once; the check waits for its beat.
+            wait_for_workspace_request(&listener, next_check_at - now)?;
             continue;
         }
+        next_check_at = now + check_interval;
         if empty_timeout_seconds == 0 {
             continue;
         }
@@ -9399,6 +9409,11 @@ fn unix_now() -> u64 {
 const DEFAULT_EMPTY_WORKSPACE_TIMEOUT_SECONDS: u64 = 30 * 60;
 const EMPTY_WORKSPACE_TIMEOUT_ENV: &str = "AGENT_WORKSPACE_EMPTY_TIMEOUT_SECONDS";
 
+/// How often the emptiness check runs, whatever the request rate. Counting
+/// windows spawns helpers on the display, so it must not run per request, and
+/// the beat must not restart on clients that ask often.
+const EMPTY_WORKSPACE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn empty_workspace_timeout_seconds() -> u64 {
     env::var(EMPTY_WORKSPACE_TIMEOUT_ENV)
         .ok()
@@ -9452,12 +9467,8 @@ fn workspace_has_window(state: &DaemonState) -> bool {
     }
 }
 
-/// Wait for a client connection, or return true when the interval passed with
-/// nothing to handle.
-fn wait_for_workspace_request(
-    listener: &UnixListener,
-    timeout: std::time::Duration,
-) -> Result<bool> {
+/// Wait for a client connection, or return when the interval passes.
+fn wait_for_workspace_request(listener: &UnixListener, timeout: std::time::Duration) -> Result<()> {
     use std::os::unix::io::AsRawFd;
     let mut fds = libc::pollfd {
         fd: listener.as_raw_fd(),
@@ -9472,9 +9483,8 @@ fn wait_for_workspace_request(
         if error.kind() != std::io::ErrorKind::Interrupted {
             return Err(error).context("failed to wait for a workspace request");
         }
-        return Ok(true);
     }
-    Ok(ready == 0)
+    Ok(())
 }
 
 fn unix_now_millis() -> u128 {
