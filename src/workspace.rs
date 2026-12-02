@@ -3355,63 +3355,48 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
         let stream = match listener.accept() {
             Ok((stream, _addr)) => stream,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                // A launched app can exit after the last client left, so its
-                // cached flag has to be refreshed here; nothing else runs it.
-                if let Err(error) = refresh_apps(&mut state) {
-                    eprintln!("workspace app status refresh failed: {error:#}");
-                }
-                let has_running_apps = state.apps.iter().any(|app| app.info.running);
-                // A launcher can exit while the app it started keeps running
-                // (`sh -c 'app &'`), so windows count too.
-                let has_windows = match list_workspace_windows_for_state(&state, true) {
-                    Ok(windows) => !windows.is_empty(),
-                    // A window list that cannot be read is not empty.
-                    Err(_) => true,
-                };
-                // A managed terminal outlives the window that opened it, and
-                // its job would be killed with the workspace.
-                let has_live_terminals = match terminal_cleanup::cleanup(
-                    &state.status.runtime_dir,
-                    &state.status.id,
-                    &state.status.session_id,
-                    &state.status.apps,
-                    true,
-                ) {
-                    Ok(actions) => !actions.is_empty(),
-                    // Terminal liveness that cannot be checked is not empty.
-                    Err(_) => true,
-                };
-                match (
-                    has_running_apps || has_live_terminals || has_windows,
-                    empty_since_unix,
-                ) {
-                    // Something runs here: this workspace is in use.
-                    (true, _) => empty_since_unix = None,
-                    // Everything that ran here has finished: start the clock,
-                    // but never earlier than the last app that stopped. A short
-                    // app can start and end between two checks.
-                    (false, previous) => {
-                        let newest_stop = state
-                            .apps
-                            .iter()
-                            .filter_map(|app| app.info.stopped_at_unix)
-                            .max()
-                            .unwrap_or(0);
-                        empty_since_unix =
-                            Some(empty_clock_start(previous, unix_now(), newest_stop));
+                if empty_timeout_seconds > 0 {
+                    // A launched app can exit after the last client left, so its
+                    // cached flag has to be refreshed here; nothing else runs it.
+                    if let Err(error) = refresh_apps(&mut state) {
+                        eprintln!("workspace app status refresh failed: {error:#}");
                     }
-                }
-                if empty_workspace_expired(unix_now(), empty_since_unix, empty_timeout_seconds) {
-                    record_event(
-                        &mut state,
-                        "workspace_empty_timeout",
-                        serde_json::json!({ "timeout_seconds": empty_timeout_seconds }),
-                    )?;
-                    eprintln!(
-                        "workspace {} stayed empty for {empty_timeout_seconds}s; stopping it",
-                        state.status.id
-                    );
-                    break;
+                    // Short-circuit: a running process already settles it, so
+                    // the terminal and window probes are skipped. Those cost a
+                    // round trip to the session and do not belong on every pass.
+                    let in_use = state.apps.iter().any(|app| app.info.running)
+                        || workspace_has_live_terminal(&state)
+                        || workspace_has_window(&state);
+                    match (in_use, empty_since_unix) {
+                        // Something runs here: this workspace is in use.
+                        (true, _) => empty_since_unix = None,
+                        // Everything that ran here has finished: start the clock,
+                        // but never earlier than the last app that stopped. A
+                        // short app can start and end between two checks.
+                        (false, previous) => {
+                            let newest_stop = state
+                                .apps
+                                .iter()
+                                .filter_map(|app| app.info.stopped_at_unix)
+                                .max()
+                                .unwrap_or(0);
+                            empty_since_unix =
+                                Some(empty_clock_start(previous, unix_now(), newest_stop));
+                        }
+                    }
+                    if empty_workspace_expired(unix_now(), empty_since_unix, empty_timeout_seconds)
+                    {
+                        record_event(
+                            &mut state,
+                            "workspace_empty_timeout",
+                            serde_json::json!({ "timeout_seconds": empty_timeout_seconds }),
+                        )?;
+                        eprintln!(
+                            "workspace {} stayed empty for {empty_timeout_seconds}s; stopping it",
+                            state.status.id
+                        );
+                        break;
+                    }
                 }
                 wait_for_workspace_request(&listener, std::time::Duration::from_secs(1))?;
                 continue;
@@ -9431,6 +9416,32 @@ fn empty_workspace_expired(now: u64, empty_since: Option<u64>, timeout_seconds: 
 /// timeout should count from that app, not from before it.
 fn empty_clock_start(previous: Option<u64>, now: u64, newest_stop: u64) -> u64 {
     previous.unwrap_or(now).max(newest_stop)
+}
+
+/// A managed terminal outlives the window that opened it, and stopping the
+/// workspace would kill the job running in it.
+fn workspace_has_live_terminal(state: &DaemonState) -> bool {
+    match terminal_cleanup::cleanup(
+        &state.status.runtime_dir,
+        &state.status.id,
+        &state.status.session_id,
+        &state.status.apps,
+        true,
+    ) {
+        Ok(actions) => !actions.is_empty(),
+        // Liveness that cannot be checked is not empty.
+        Err(_) => true,
+    }
+}
+
+/// A launcher can exit while the app it started keeps running
+/// (`sh -c 'app &'`), so a window on the display still counts as in use.
+fn workspace_has_window(state: &DaemonState) -> bool {
+    match list_workspace_windows_for_state(state, true) {
+        Ok(windows) => !windows.is_empty(),
+        // A window list that cannot be read is not empty.
+        Err(_) => true,
+    }
 }
 
 /// Sleep until a client connects or the check interval passes. A plain sleep
