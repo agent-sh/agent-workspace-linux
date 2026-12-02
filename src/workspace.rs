@@ -3475,6 +3475,49 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
 /// The runtime directory outlives a stop so its logs and events stay readable.
 /// A cleanup delay outlives the stop too, so it needs a process of its own: the
 /// daemon is about to exit.
+/// Held while a runtime directory is created and recorded, and while a timer
+/// checks and removes one. The file sits beside the workspace directory, so
+/// removing that directory cannot take the lock with it.
+struct WorkspaceLock {
+    _file: fs::File,
+}
+
+impl WorkspaceLock {
+    fn acquire(runtime_dir: &Path) -> Result<Self> {
+        let name = runtime_dir
+            .file_name()
+            .context("workspace runtime directory has no name")?
+            .to_string_lossy()
+            .to_string();
+        let base = runtime_dir
+            .parent()
+            .context("workspace runtime directory has no parent")?;
+        if !base.exists() {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(PRIVATE_RUNTIME_DIR_MODE)
+                .create(base)
+                .with_context(|| format!("failed to create {}", base.display()))?;
+        }
+        let path = base.join(format!("{name}.lock"));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        use std::os::unix::io::AsRawFd;
+        // Both sides hold it briefly, so waiting is the whole point.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("failed to lock {}", path.display()));
+        }
+        Ok(Self { _file: file })
+    }
+}
+
 fn spawn_runtime_cleanup(id: &str, session_id: &str, seconds: u64) -> Result<()> {
     let mut helper = Command::new(daemon_executable_path()?);
     helper
@@ -3506,6 +3549,7 @@ pub fn run_runtime_cleanup(args: Vec<String>) -> Result<()> {
         .context("cleanup delay must be a whole number of seconds")?;
     thread::sleep(Duration::from_secs(seconds));
     let runtime_dir = workspace_dir(&id);
+    let _lock = WorkspaceLock::acquire(&runtime_dir)?;
     if !runtime_belongs_to_run(&runtime_dir, session_id) {
         return Ok(());
     }
@@ -3655,7 +3699,16 @@ fn prepare_workspace_start(options: WorkspaceStartOptions) -> Result<WorkspaceSt
     ) {
         validate_unix_socket_path(&runtime_dir.join(crate::session::kwin::WAYLAND_SOCKET))?;
     }
+    // A timer left by an earlier run must not remove the folder while this run
+    // is creating it and recording itself, so both sides take the same lock.
+    let _lock = WorkspaceLock::acquire(&runtime_dir)?;
     create_private_runtime_dir(&runtime_dir)?;
+    let session_id = new_session_id(&id);
+    fs::write(
+        runtime_dir.join(WORKSPACE_RUN_FILE),
+        format!("{session_id}\n"),
+    )
+    .with_context(|| format!("failed to record the run of {}", runtime_dir.display()))?;
     create_client_runtime(&runtime_dir)?;
     remove_stale_socket(&socket_path)?;
     remove_stale_socket(&runtime_dir.join(DAEMON_PID_FILE))?;
@@ -3670,13 +3723,6 @@ fn prepare_workspace_start(options: WorkspaceStartOptions) -> Result<WorkspaceSt
     } else {
         String::new()
     };
-    let session_id = new_session_id(&id);
-    fs::write(
-        runtime_dir.join(WORKSPACE_RUN_FILE),
-        format!("{session_id}\n"),
-    )
-    .with_context(|| format!("failed to record the run of {}", runtime_dir.display()))?;
-
     Ok(WorkspaceStartPlan::Start(DaemonOptions {
         id,
         session: options.session,
