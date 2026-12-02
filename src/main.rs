@@ -166,6 +166,10 @@ async fn main() -> Result<()> {
             args.remove(0);
             workspace::run_daemon(parse_daemon_options(args)?)
         }
+        Some(workspace::CLEANUP_AFTER_WORKSPACE_COMMAND) => {
+            args.remove(0);
+            workspace::run_runtime_cleanup(args)
+        }
         Some("--help") | Some("-h") | None => {
             print_help();
             Ok(())
@@ -1165,6 +1169,14 @@ fn parse_start_options(args: &[String]) -> Result<ParsedStartOptions> {
                 options.user_acknowledged_hidden_workspace = true;
                 index += 1;
             }
+            "--clean-after" => {
+                options.clean_after_seconds = workspace::parse_clean_after_seconds(value_after(
+                    args,
+                    index,
+                    "--clean-after",
+                )?)?;
+                index += 2;
+            }
             "--profile" => {
                 profile_id = Some(value_after(args, index, "--profile")?.to_string());
                 index += 2;
@@ -1260,6 +1272,14 @@ fn parse_open_profile_options(
             "--ack-hidden-workspace" => {
                 options.user_acknowledged_hidden_workspace = true;
                 index += 1;
+            }
+            "--clean-after" => {
+                options.clean_after_seconds = workspace::parse_clean_after_seconds(value_after(
+                    args,
+                    index,
+                    "--clean-after",
+                )?)?;
+                index += 2;
             }
             "--dry-run" => {
                 open_options.setup.dry_run = true;
@@ -4279,6 +4299,7 @@ fn parse_daemon_options(args: Vec<String>) -> Result<DaemonOptions> {
     let mut socket_path = None;
     let mut xauthority_path = None;
     let mut permissions_source = None;
+    let mut clean_after_seconds = None;
     let mut protocol = None;
     let mut user_acknowledged_hidden_workspace = false;
     let mut index = 0;
@@ -4374,6 +4395,14 @@ fn parse_daemon_options(args: Vec<String>) -> Result<DaemonOptions> {
                 user_acknowledged_hidden_workspace = true;
                 index += 1;
             }
+            "--clean-after" => {
+                clean_after_seconds = workspace::parse_clean_after_seconds(value_after(
+                    &args,
+                    index,
+                    "--clean-after",
+                )?)?;
+                index += 2;
+            }
             flag => bail!("unknown daemon option '{flag}'"),
         }
     }
@@ -4407,6 +4436,7 @@ fn parse_daemon_options(args: Vec<String>) -> Result<DaemonOptions> {
         runtime_dir: runtime_dir.context("daemon missing --runtime-dir")?,
         socket_path: socket_path.context("daemon missing --socket")?,
         xauthority_path: xauthority_path.context("daemon missing --xauthority")?,
+        clean_after_seconds,
         permissions_source,
     })
 }
@@ -4464,7 +4494,7 @@ Usage:
   agent-workspace-linux profile template project-dev [--id ID] [--host-path PATH]
   agent-workspace-linux profile template chrome [--id ID] [--browser-path PATH]
   agent-workspace-linux profile template browser-session [--id ID] [--browser-path PATH] --user-data-dir PATH
-  agent-workspace-linux workspace start [--dry-run] --ack-hidden-workspace [--foreground] [--profile PROFILE] [--id ID] [--purpose TEXT] [--session x11|kwin|gnome|i3|hyprland|cosmic] [--session-version VERSION|host] [--scale N] [--width PX] [--height PX]
+  agent-workspace-linux workspace start [--dry-run] --ack-hidden-workspace [--foreground] [--profile PROFILE] [--id ID] [--purpose TEXT] [--clean-after SECONDS] [--session x11|kwin|gnome|i3|hyprland|cosmic] [--session-version VERSION|host] [--scale N] [--width PX] [--height PX]
   agent-workspace-linux workspace open-profile [--dry-run] [--ack-hidden-workspace] --profile PROFILE [--setup] [--setup-timeout-ms N] [--setup-kill-on-timeout] [--startup-wait-window] [--startup-window-timeout-ms N] [--startup-screenshot-window] [--id ID] [--purpose TEXT] [--session x11|kwin|gnome|i3|hyprland|cosmic] [--session-version VERSION|host] [--scale N] [--width PX] [--height PX]
   agent-workspace-linux workspace list
   agent-workspace-linux workspace cleanup [--id ID] [--dry-run]

@@ -32,6 +32,8 @@ use std::{
 };
 
 pub const DEFAULT_WORKSPACE_ID: &str = "default";
+/// Internal entry point for the delayed runtime cleanup a daemon leaves behind.
+pub const CLEANUP_AFTER_WORKSPACE_COMMAND: &str = "__cleanup-after";
 const IPC_PROTOCOL_NAME: &str = "agent-workspace-linux.ipc";
 /// Bumped when daemon replies change shape. A daemon starts only for a
 /// spawner of the same version: an MCP server older than the binary cannot
@@ -179,6 +181,9 @@ pub struct WorkspaceStartOptions {
     pub user_acknowledged_hidden_workspace: bool,
     pub width: u32,
     pub height: u32,
+    /// Seconds after the workspace stops before its runtime directory is
+    /// removed. `None` keeps it, which is the default.
+    pub clean_after_seconds: Option<u64>,
     /// Path to the active spawn-time MCP permission ceiling JSON, forwarded to
     /// the detached daemon so it can enforce the ceiling on every launch.
     pub permissions_source: Option<PathBuf>,
@@ -196,6 +201,7 @@ impl Default for WorkspaceStartOptions {
             user_acknowledged_hidden_workspace: false,
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
+            clean_after_seconds: None,
             permissions_source: None,
         }
     }
@@ -217,6 +223,9 @@ pub struct DaemonOptions {
     pub runtime_dir: PathBuf,
     pub socket_path: PathBuf,
     pub xauthority_path: PathBuf,
+    /// Seconds after this daemon stops before its runtime directory is removed.
+    /// `None` keeps the directory for later log and event reads.
+    pub clean_after_seconds: Option<u64>,
     /// Path to the spawn-time MCP permission ceiling JSON, if one was active
     /// when this daemon was started. The daemon loads and enforces it on every
     /// mutating IPC request so the ceiling holds regardless of IPC origin.
@@ -3435,6 +3444,56 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
     write_workspace_manifest(&state.status, Some(unix_now()))?;
     session.shutdown();
     let _ = fs::remove_file(&state.status.socket_path);
+    if let Some(seconds) = options.clean_after_seconds {
+        if let Err(error) = spawn_runtime_cleanup(&state.status.id, seconds) {
+            eprintln!(
+                "workspace {} kept its runtime: cleanup could not be scheduled: {error:#}",
+                state.status.id
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The runtime directory outlives a stop so its logs and events stay readable.
+/// A cleanup delay outlives the stop too, so it needs a process of its own: the
+/// daemon is about to exit.
+fn spawn_runtime_cleanup(id: &str, seconds: u64) -> Result<()> {
+    let mut helper = Command::new(daemon_executable_path()?);
+    helper
+        .arg(CLEANUP_AFTER_WORKSPACE_COMMAND)
+        .arg(id)
+        .arg(seconds.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Its own group, so stopping this daemon does not kill the timer.
+        .process_group(0);
+    helper
+        .spawn()
+        .context("failed to spawn workspace runtime cleanup")?;
+    Ok(())
+}
+
+/// Remove a stopped workspace's runtime directory after the delay it was
+/// started with. Cleanup skips a workspace that is running again, so a restart
+/// before the deadline keeps its fresh runtime.
+pub fn run_runtime_cleanup(args: Vec<String>) -> Result<()> {
+    let [id, seconds] = args.as_slice() else {
+        bail!("{CLEANUP_AFTER_WORKSPACE_COMMAND} expects <id> <seconds>");
+    };
+    let id = sanitize_workspace_id(id)?;
+    let seconds: u64 = seconds.parse().with_context(|| {
+        format!("{CLEANUP_AFTER_WORKSPACE_COMMAND} seconds must be a whole number")
+    })?;
+    thread::sleep(Duration::from_secs(seconds));
+    let cleanup = cleanup_stale_workspaces(Some(id), false)?;
+    for entry in &cleanup.removed {
+        eprintln!(
+            "removed runtime for workspace {} {}s after it stopped",
+            entry.id, seconds
+        );
+    }
     Ok(())
 }
 
@@ -3602,6 +3661,7 @@ fn prepare_workspace_start(options: WorkspaceStartOptions) -> Result<WorkspaceSt
         runtime_dir,
         socket_path,
         xauthority_path,
+        clean_after_seconds: options.clean_after_seconds,
         permissions_source: options.permissions_source,
     }))
 }
@@ -3673,6 +3733,9 @@ fn daemon_command(options: &DaemonOptions, detached: bool) -> Result<Command> {
     }
     if options.user_acknowledged_hidden_workspace {
         daemon.arg("--ack-hidden-workspace");
+    }
+    if let Some(seconds) = options.clean_after_seconds {
+        daemon.arg("--clean-after").arg(seconds.to_string());
     }
     daemon
         .arg("--display")
@@ -9507,6 +9570,21 @@ fn empty_workspace_timeout_seconds(value: Option<&std::ffi::OsStr>) -> Result<u6
         })
 }
 
+/// `-1` keeps the runtime directory after the workspace stops, and that is the
+/// default. `0` removes it as soon as the workspace stops. Anything else is the
+/// number of seconds to wait first.
+pub fn parse_clean_after_seconds(value: &str) -> Result<Option<u64>> {
+    let seconds: i64 = value
+        .trim()
+        .parse()
+        .context("--clean-after must be -1 or a nonnegative number of seconds")?;
+    match seconds {
+        -1 => Ok(None),
+        seconds if seconds >= 0 => Ok(Some(seconds as u64)),
+        _ => bail!("--clean-after must be -1 or a nonnegative number of seconds"),
+    }
+}
+
 fn empty_workspace_expired(
     empty_since: &mut Option<Instant>,
     in_use: bool,
@@ -9622,6 +9700,15 @@ mod tests {
             start + timeout * 3,
             timeout
         ));
+    }
+
+    #[test]
+    fn clean_after_seconds_keeps_the_directory_unless_set() {
+        assert_eq!(parse_clean_after_seconds("-1").unwrap(), None);
+        assert_eq!(parse_clean_after_seconds("0").unwrap(), Some(0));
+        assert_eq!(parse_clean_after_seconds("90").unwrap(), Some(90));
+        assert!(parse_clean_after_seconds("-2").is_err());
+        assert!(parse_clean_after_seconds("soon").is_err());
     }
 
     // 2026-10-26: a note before the error hid GNOME's scale message.
