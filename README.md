@@ -64,13 +64,13 @@ git clone --branch v0.6.6 --depth 1 https://github.com/agent-sh/agent-workspace-
 (cd agent-workspace-linux && ./install.sh)
 
 # Or install just the binary with Cargo
-cargo install --locked --git https://github.com/agent-sh/agent-workspace-linux --tag v0.6.6 agent-workspace-linux
+cargo install --locked --root "$HOME/.local" --git https://github.com/agent-sh/agent-workspace-linux --tag v0.6.6 agent-workspace-linux
 ```
 
 Prebuilt `x86_64` and `aarch64` binaries with `.sha256` sidecars are on [GitHub Releases](https://github.com/agent-sh/agent-workspace-linux/releases/latest). Verify with `sha256sum -c`, `chmod +x`, and put the binary on your `PATH`.
 Starting with v0.6.5, both binaries are built on Ubuntu 24.04 (glibc 2.39) and tested on Debian 13.
 
-**3. Register the MCP server.** For hosts that read `.mcp.json`:
+**3. Register the MCP server.** Run `command -v agent-workspace-linux` and use its absolute path as `command` in your host’s `.mcp.json`. For example:
 
 ```json
 {
