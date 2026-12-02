@@ -3352,74 +3352,74 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
     let empty_timeout_seconds = empty_workspace_timeout_seconds();
     let mut empty_since_unix = Some(unix_now());
     loop {
-        let stream = match listener.accept() {
-            Ok((stream, _addr)) => stream,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if empty_timeout_seconds > 0 {
-                    // A launched app can exit after the last client left, so its
-                    // cached flag has to be refreshed here; nothing else runs it.
-                    if let Err(error) = refresh_apps(&mut state) {
-                        eprintln!("workspace app status refresh failed: {error:#}");
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                // Accepted sockets are blocking on Linux, but say so rather than
+                // rely on that: the request handler reads whole messages.
+                stream
+                    .set_nonblocking(false)
+                    .context("failed to make an accepted workspace socket blocking")?;
+                let should_stop = match handle_stream(stream, &mut state) {
+                    Ok(should_stop) => should_stop,
+                    Err(error) => {
+                        eprintln!("workspace IPC request failed: {error:#}");
+                        false
                     }
-                    // Short-circuit: a running process already settles it, so
-                    // the terminal and window probes are skipped. Those cost a
-                    // round trip to the session and do not belong on every pass.
-                    let in_use = state.apps.iter().any(|app| app.info.running)
-                        || workspace_has_live_terminal(&state)
-                        || workspace_has_window(&state);
-                    match (in_use, empty_since_unix) {
-                        // Something runs here: this workspace is in use.
-                        (true, _) => empty_since_unix = None,
-                        // Everything that ran here has finished: start the clock,
-                        // but never earlier than the last app that stopped. A
-                        // short app can start and end between two checks.
-                        (false, previous) => {
-                            let newest_stop = state
-                                .apps
-                                .iter()
-                                .filter_map(|app| app.info.stopped_at_unix)
-                                .max()
-                                .unwrap_or(0);
-                            empty_since_unix =
-                                Some(empty_clock_start(previous, unix_now(), newest_stop));
-                        }
-                    }
-                    if empty_workspace_expired(unix_now(), empty_since_unix, empty_timeout_seconds)
-                    {
-                        record_event(
-                            &mut state,
-                            "workspace_empty_timeout",
-                            serde_json::json!({ "timeout_seconds": empty_timeout_seconds }),
-                        )?;
-                        eprintln!(
-                            "workspace {} stayed empty for {empty_timeout_seconds}s; stopping it",
-                            state.status.id
-                        );
-                        break;
-                    }
+                };
+                if should_stop {
+                    break;
                 }
-                wait_for_workspace_request(&listener, std::time::Duration::from_secs(1))?;
-                continue;
             }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(error) => {
                 eprintln!("workspace IPC accept failed: {error}");
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 continue;
             }
-        };
-        // Accepted sockets are blocking on Linux, but say so rather than rely
-        // on that: the request handler reads and writes whole messages.
-        stream
-            .set_nonblocking(false)
-            .context("failed to make an accepted workspace socket blocking")?;
-        let should_stop = match handle_stream(stream, &mut state) {
-            Ok(should_stop) => should_stop,
-            Err(error) => {
-                eprintln!("workspace IPC request failed: {error:#}");
-                false
+        }
+        // Probe only when nothing arrives for a whole interval. Counting windows
+        // and terminals means spawning helpers on the display, so it must never
+        // sit in front of a client's next click or key.
+        if !wait_for_workspace_request(&listener, std::time::Duration::from_secs(1))? {
+            continue;
+        }
+        if empty_timeout_seconds == 0 {
+            continue;
+        }
+        // A launched app can exit after the last client left, so its cached flag
+        // has to be refreshed here; nothing else runs it.
+        if let Err(error) = refresh_apps(&mut state) {
+            eprintln!("workspace app status refresh failed: {error:#}");
+        }
+        let in_use = state.apps.iter().any(|app| app.info.running)
+            || workspace_has_live_terminal(&state)
+            || workspace_has_window(&state);
+        match (in_use, empty_since_unix) {
+            // Something runs here: this workspace is in use.
+            (true, _) => empty_since_unix = None,
+            // Everything that ran here has finished: start the clock, but never
+            // earlier than the last app that stopped. A short app can start and
+            // end between two checks.
+            (false, previous) => {
+                let newest_stop = state
+                    .apps
+                    .iter()
+                    .filter_map(|app| app.info.stopped_at_unix)
+                    .max()
+                    .unwrap_or(0);
+                empty_since_unix = Some(empty_clock_start(previous, unix_now(), newest_stop));
             }
-        };
-        if should_stop {
+        }
+        if empty_workspace_expired(unix_now(), empty_since_unix, empty_timeout_seconds) {
+            record_event(
+                &mut state,
+                "workspace_empty_timeout",
+                serde_json::json!({ "timeout_seconds": empty_timeout_seconds }),
+            )?;
+            eprintln!(
+                "workspace {} stayed empty for {empty_timeout_seconds}s; stopping it",
+                state.status.id
+            );
             break;
         }
     }
@@ -9435,19 +9435,29 @@ fn workspace_has_live_terminal(state: &DaemonState) -> bool {
 }
 
 /// A launcher can exit while the app it started keeps running
-/// (`sh -c 'app &'`), so a window on the display still counts as in use.
+/// (`sh -c 'app &'`), so a window on the display still counts as in use. The
+/// window manager keeps an invisible, unnamed window of its own, which is not an
+/// app and would otherwise keep the workspace alive forever.
 fn workspace_has_window(state: &DaemonState) -> bool {
     match list_workspace_windows_for_state(state, true) {
-        Ok(windows) => !windows.is_empty(),
+        Ok(windows) => windows.iter().any(|window| {
+            let window_manager_window = state
+                .status
+                .window_manager_pid
+                .is_some_and(|wm| window.pid == Some(wm));
+            !window_manager_window && (window.visible || !window.title.trim().is_empty())
+        }),
         // A window list that cannot be read is not empty.
         Err(_) => true,
     }
 }
 
-/// Sleep until a client connects or the check interval passes. A plain sleep
-/// would hold every queued request for up to the whole interval, which shows up
-/// as input lag in the viewer.
-fn wait_for_workspace_request(listener: &UnixListener, timeout: std::time::Duration) -> Result<()> {
+/// Wait for a client connection, or return true when the interval passed with
+/// nothing to handle.
+fn wait_for_workspace_request(
+    listener: &UnixListener,
+    timeout: std::time::Duration,
+) -> Result<bool> {
     use std::os::unix::io::AsRawFd;
     let mut fds = libc::pollfd {
         fd: listener.as_raw_fd(),
@@ -9462,8 +9472,9 @@ fn wait_for_workspace_request(listener: &UnixListener, timeout: std::time::Durat
         if error.kind() != std::io::ErrorKind::Interrupted {
             return Err(error).context("failed to wait for a workspace request");
         }
+        return Ok(true);
     }
-    Ok(())
+    Ok(ready == 0)
 }
 
 fn unix_now_millis() -> u128 {
