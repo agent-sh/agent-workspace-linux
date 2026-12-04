@@ -1,12 +1,14 @@
-# @agent-sh/agent-workspace-linux
+# @avifen/agent-workspace-linux
 
 npm distribution wrapper for the [`agent-workspace-linux`](https://github.com/agent-sh/agent-workspace-linux) MCP server: background Linux desktops for AI agents.
 
 ## Installation
 
 ```sh
-npm install -g @agent-sh/agent-workspace-linux
+npm install -g @avifen/agent-workspace-linux
 ```
+
+Versions up to 0.6.4 are on npm as `@agent-sh/agent-workspace-linux`, which stays at 0.6.4.
 
 The installer automatically downloads the prebuilt binary for your architecture
 from the matching [GitHub Release](https://github.com/agent-sh/agent-workspace-linux/releases),
@@ -16,7 +18,7 @@ then verifies the required `<asset>.sha256` sidecar before installing it.
 
 > **Note — `--ignore-scripts`:** package managers that skip lifecycle scripts (e.g. `pnpm` with `ignore-scripts=true`, some CI setups) will not download the binary automatically. Run the postinstall manually to recover:
 > ```sh
-> node $(npm root -g)/@agent-sh/agent-workspace-linux/scripts/postinstall.js
+> node $(npm root -g)/@avifen/agent-workspace-linux/scripts/postinstall.js
 > ```
 
 Release downloads accept absolute or relative HTTPS redirect locations, with

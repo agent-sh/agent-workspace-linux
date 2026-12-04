@@ -1,5 +1,5 @@
 {
-  "name": "@agent-sh/agent-workspace-linux",
+  "name": "@avifen/agent-workspace-linux",
   "version": "0.6.6",
   "description": "Background Linux desktops for AI agents: the MCP server binary wrapper.",
   "license": "MIT",
