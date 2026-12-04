@@ -8,7 +8,9 @@ npm distribution wrapper for the [`agent-workspace-linux`](https://github.com/ag
 npm install -g @avifen/agent-workspace-linux
 ```
 
-Versions up to 0.6.4 are on npm as `@agent-sh/agent-workspace-linux`, which stays at 0.6.4.
+Versions up to 0.6.4 are on npm as `@agent-sh/agent-workspace-linux`, which stays at 0.6.4. If you
+have it installed, run `npm uninstall -g @agent-sh/agent-workspace-linux` first: both packages
+install the same command, and npm refuses to overwrite it.
 
 The installer automatically downloads the prebuilt binary for your architecture
 from the matching [GitHub Release](https://github.com/agent-sh/agent-workspace-linux/releases),

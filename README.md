@@ -66,7 +66,8 @@ git clone --branch v0.6.6 --depth 1 https://github.com/agent-sh/agent-workspace-
 # Or install just the binary with Cargo
 cargo install --locked --root "$HOME/.local" --git https://github.com/agent-sh/agent-workspace-linux --tag v0.6.6 agent-workspace-linux
 
-# npm, once @avifen/agent-workspace-linux is published: downloads the prebuilt binary and checks its sha256
+# npm, once @avifen/agent-workspace-linux is published: downloads the prebuilt binary and checks its sha256.
+# If you have the old package, remove it first: npm uninstall -g @agent-sh/agent-workspace-linux
 npm install -g @avifen/agent-workspace-linux
 ```
 
