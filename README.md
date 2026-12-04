@@ -56,7 +56,7 @@ sudo apt install xvfb openbox xdotool xauth x11-utils imagemagick xclip \
 
 Other backends need [their own packages](#backend-packages).
 
-**2. The binary.** From the next npm release the package is `@avifen/agent-workspace-linux`; `@agent-sh/agent-workspace-linux` stays at 0.6.4. Until that release is on npm, use the prebuilt 0.6.6 binary from [GitHub Releases](https://github.com/agent-sh/agent-workspace-linux/releases/latest) or build the tagged source.
+**2. The binary.** The npm package is `@avifen/agent-workspace-linux`; `@agent-sh/agent-workspace-linux` stays at 0.6.4 and gets no further releases for now. You can also use the prebuilt binary from [GitHub Releases](https://github.com/agent-sh/agent-workspace-linux/releases/latest) or build the tagged source.
 
 ```bash
 # Install the binary and bundled skill from the release source
