@@ -59,7 +59,7 @@ function makeFixture(t) {
   fs.mkdirSync(path.join(dir, "scripts"));
   fs.writeFileSync(
     path.join(dir, "package.json"),
-    JSON.stringify({ name: "@agent-sh/agent-workspace-linux", version: VERSION })
+    JSON.stringify({ name: "@avifen/agent-workspace-linux", version: VERSION })
   );
   return { dir, binDir: path.join(dir, "bin"), destPath: path.join(dir, "bin", "agent-workspace-linux") };
 }

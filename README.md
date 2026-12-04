@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://github.com/agent-sh/agent-workspace-linux/actions/workflows/ci.yml"><img src="https://github.com/agent-sh/agent-workspace-linux/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/agent-sh/agent-workspace-linux/releases/latest"><img src="https://img.shields.io/github/v/release/agent-sh/agent-workspace-linux?label=release&color=blue" alt="Release"></a>
-  <a href="https://www.npmjs.com/package/@agent-sh/agent-workspace-linux"><img src="https://img.shields.io/npm/v/@agent-sh/agent-workspace-linux?label=npm&color=blue" alt="npm"></a>
+  <a href="https://www.npmjs.com/package/@avifen/agent-workspace-linux"><img src="https://img.shields.io/npm/v/@avifen/agent-workspace-linux?label=npm&color=blue" alt="npm"></a>
   <img src="https://img.shields.io/badge/platform-Linux-informational" alt="Platform: Linux">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
@@ -56,7 +56,7 @@ sudo apt install xvfb openbox xdotool xauth x11-utils imagemagick xclip \
 
 Other backends need [their own packages](#backend-packages).
 
-**2. The binary.** npm still serves 0.6.4. Until npm publishing is fixed, use the prebuilt 0.6.6 binary from [GitHub Releases](https://github.com/agent-sh/agent-workspace-linux/releases/latest) or build the tagged source.
+**2. The binary.** From the next npm release the package is `@avifen/agent-workspace-linux`; `@agent-sh/agent-workspace-linux` stays at 0.6.4. Until that release is on npm, use the prebuilt 0.6.6 binary from [GitHub Releases](https://github.com/agent-sh/agent-workspace-linux/releases/latest) or build the tagged source.
 
 ```bash
 # Install the binary and bundled skill from the release source
@@ -65,6 +65,9 @@ git clone --branch v0.6.6 --depth 1 https://github.com/agent-sh/agent-workspace-
 
 # Or install just the binary with Cargo
 cargo install --locked --root "$HOME/.local" --git https://github.com/agent-sh/agent-workspace-linux --tag v0.6.6 agent-workspace-linux
+
+# npm, once @avifen/agent-workspace-linux is published: downloads the prebuilt binary and checks its sha256
+npm install -g @avifen/agent-workspace-linux
 ```
 
 Prebuilt `x86_64` and `aarch64` binaries with `.sha256` sidecars are on [GitHub Releases](https://github.com/agent-sh/agent-workspace-linux/releases/latest). Verify with `sha256sum -c`, `chmod +x`, and put the binary on your `PATH`.

@@ -177,7 +177,7 @@ jobs:
           node-version: "20"
 
       - name: Install agnix
-        run: npm install -g agnix
+        run: npm install -g @avifen/agnix
 
       - name: Validate agent skill
         run: agnix skills/

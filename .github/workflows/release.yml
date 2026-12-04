@@ -125,7 +125,7 @@ jobs:
           generate_release_notes: true
 
   # After both target binaries are attached to the Release, publish the npm
-  # wrapper so `npm install -g @agent-sh/agent-workspace-linux` resolves the new version.
+  # wrapper so `npm install -g @avifen/agent-workspace-linux` resolves the new version.
   # The wrapper's postinstall downloads the matching binary and verifies its
   # `.sha256` sidecar from the Release, so those assets must exist first — hence
   # `needs: build`.
@@ -163,7 +163,7 @@ jobs:
         working-directory: npm
         run: |
           version="${GITHUB_REF_NAME#v}"
-          if npm view "@agent-sh/agent-workspace-linux@$version" version >/dev/null 2>&1; then
+          if npm view "@avifen/agent-workspace-linux@$version" version >/dev/null 2>&1; then
             echo "$version is already published"
           else
             npm publish --access public --provenance
