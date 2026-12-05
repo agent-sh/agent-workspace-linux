@@ -32,6 +32,8 @@ use std::{
 };
 
 pub const DEFAULT_WORKSPACE_ID: &str = "default";
+/// Internal entry point for the delayed runtime cleanup a daemon leaves behind.
+pub const CLEANUP_AFTER_WORKSPACE_COMMAND: &str = "__cleanup-after";
 const IPC_PROTOCOL_NAME: &str = "agent-workspace-linux.ipc";
 /// Bumped when daemon replies change shape. A daemon starts only for a
 /// spawner of the same version: an MCP server older than the binary cannot
@@ -62,6 +64,10 @@ const ESRCH: i32 = 3;
 const PRIVATE_RUNTIME_DIR_MODE: u32 = 0o700;
 const PRIVATE_SOCKET_MODE: u32 = 0o600;
 const DAEMON_PID_FILE: &str = "daemon.pid";
+/// Session id of the run that owns the runtime directory. Written before the
+/// session starts, so a late cleanup timer from an earlier run can tell the
+/// folder no longer belongs to it.
+const WORKSPACE_RUN_FILE: &str = "run-session";
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
 pub(crate) const MAX_CLIPBOARD_TEXT_BYTES: usize = 64 * 1024;
 const EVENT_LOG_FILE: &str = "events.jsonl";
@@ -179,6 +185,9 @@ pub struct WorkspaceStartOptions {
     pub user_acknowledged_hidden_workspace: bool,
     pub width: u32,
     pub height: u32,
+    /// Seconds after the workspace stops before its runtime directory is
+    /// removed. `None` keeps it, which is the default.
+    pub clean_after_seconds: Option<u64>,
     /// Path to the active spawn-time MCP permission ceiling JSON, forwarded to
     /// the detached daemon so it can enforce the ceiling on every launch.
     pub permissions_source: Option<PathBuf>,
@@ -196,6 +205,7 @@ impl Default for WorkspaceStartOptions {
             user_acknowledged_hidden_workspace: false,
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
+            clean_after_seconds: None,
             permissions_source: None,
         }
     }
@@ -217,6 +227,9 @@ pub struct DaemonOptions {
     pub runtime_dir: PathBuf,
     pub socket_path: PathBuf,
     pub xauthority_path: PathBuf,
+    /// Seconds after this daemon stops before its runtime directory is removed.
+    /// `None` keeps the directory for later log and event reads.
+    pub clean_after_seconds: Option<u64>,
     /// Path to the spawn-time MCP permission ceiling JSON, if one was active
     /// when this daemon was started. The daemon loads and enforces it on every
     /// mutating IPC request so the ceiling holds regardless of IPC origin.
@@ -3260,6 +3273,13 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
         if !status.success() {
             bail!("versioned workspace daemon exited with {status}");
         }
+        if let Some(seconds) = options.clean_after_seconds {
+            if let Err(error) = spawn_runtime_cleanup(&id, &session_id, seconds) {
+                eprintln!(
+                    "workspace {id} kept its runtime: cleanup could not be scheduled: {error:#}"
+                );
+            }
+        }
         return Ok(());
     }
     if options.session.version.is_some() {
@@ -3435,7 +3455,114 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
     write_workspace_manifest(&state.status, Some(unix_now()))?;
     session.shutdown();
     let _ = fs::remove_file(&state.status.socket_path);
+    if let Some(seconds) = options.clean_after_seconds {
+        // Inside a versioned runtime the folder is a bind mount of the prepared
+        // userspace, which only the host supervisor can tear down.
+        if !crate::session::runtime::inside(options.session) {
+            if let Err(error) =
+                spawn_runtime_cleanup(&state.status.id, &state.status.session_id, seconds)
+            {
+                eprintln!(
+                    "workspace {} kept its runtime: cleanup could not be scheduled: {error:#}",
+                    state.status.id
+                );
+            }
+        }
+    }
     Ok(())
+}
+
+/// The runtime directory outlives a stop so its logs and events stay readable.
+/// A cleanup delay outlives the stop too, so it needs a process of its own: the
+/// daemon is about to exit.
+/// Held while a runtime directory is created and recorded, and while a timer
+/// checks and removes one. The file sits beside the workspace directory, so
+/// removing that directory cannot take the lock with it.
+struct WorkspaceLock {
+    _file: fs::File,
+}
+
+impl WorkspaceLock {
+    fn acquire(runtime_dir: &Path) -> Result<Self> {
+        // The lock is taken before the workspace directory is created, so the
+        // base has to be trusted first; otherwise a planted link or a held lock
+        // in a shared location stands in for it.
+        verify_runtime_base(runtime_dir)?;
+        let name = runtime_dir
+            .file_name()
+            .context("workspace runtime directory has no name")?
+            .to_string_lossy()
+            .to_string();
+        let base = runtime_dir
+            .parent()
+            .context("workspace runtime directory has no parent")?;
+        let path = base.join(format!("{name}.lock"));
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        use std::os::unix::io::AsRawFd;
+        // Both sides hold it briefly, so waiting is the whole point.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("failed to lock {}", path.display()));
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+fn spawn_runtime_cleanup(id: &str, session_id: &str, seconds: u64) -> Result<()> {
+    let mut helper = Command::new(daemon_executable_path()?);
+    helper
+        .arg(CLEANUP_AFTER_WORKSPACE_COMMAND)
+        .arg(id)
+        .arg(session_id)
+        .arg(seconds.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Its own group, so stopping this daemon does not kill the timer.
+        .process_group(0);
+    helper
+        .spawn()
+        .context("failed to spawn workspace runtime cleanup")?;
+    Ok(())
+}
+
+/// Remove a stopped workspace's runtime directory after the delay it was
+/// started with. Cleanup skips a workspace that is running again, so a restart
+/// before the deadline keeps its fresh runtime.
+pub fn run_runtime_cleanup(args: Vec<String>) -> Result<()> {
+    let [id, session_id, seconds] = args.as_slice() else {
+        bail!("{CLEANUP_AFTER_WORKSPACE_COMMAND} expects <id> <session-id> <seconds>");
+    };
+    let id = sanitize_workspace_id(id)?;
+    let seconds: u64 = seconds
+        .parse()
+        .context("cleanup delay must be a whole number of seconds")?;
+    thread::sleep(Duration::from_secs(seconds));
+    let runtime_dir = workspace_dir(&id);
+    let _lock = WorkspaceLock::acquire(&runtime_dir)?;
+    if !runtime_belongs_to_run(&runtime_dir, session_id) {
+        return Ok(());
+    }
+    remove_stale_runtime(&runtime_dir)
+        .with_context(|| format!("failed to remove {}", runtime_dir.display()))?;
+    eprintln!("removed runtime for workspace {id} {seconds}s after it stopped");
+    Ok(())
+}
+
+/// Only the run that asked for cleanup may remove the folder. Every start
+/// records its own run before the session begins, so a timer left by an earlier
+/// run sees a different id and leaves the folder alone.
+fn runtime_belongs_to_run(runtime_dir: &Path, session_id: &str) -> bool {
+    fs::read_to_string(runtime_dir.join(WORKSPACE_RUN_FILE))
+        .is_ok_and(|content| content.trim() == session_id)
 }
 
 fn workspace_start_preview(options: WorkspaceStartOptions) -> Result<WorkspaceStartPreview> {
@@ -3570,7 +3697,16 @@ fn prepare_workspace_start(options: WorkspaceStartOptions) -> Result<WorkspaceSt
     ) {
         validate_unix_socket_path(&runtime_dir.join(crate::session::kwin::WAYLAND_SOCKET))?;
     }
+    // A timer left by an earlier run must not remove the folder while this run
+    // is creating it and recording itself, so both sides take the same lock.
+    let _lock = WorkspaceLock::acquire(&runtime_dir)?;
     create_private_runtime_dir(&runtime_dir)?;
+    let session_id = new_session_id(&id);
+    fs::write(
+        runtime_dir.join(WORKSPACE_RUN_FILE),
+        format!("{session_id}\n"),
+    )
+    .with_context(|| format!("failed to record the run of {}", runtime_dir.display()))?;
     create_client_runtime(&runtime_dir)?;
     remove_stale_socket(&socket_path)?;
     remove_stale_socket(&runtime_dir.join(DAEMON_PID_FILE))?;
@@ -3585,8 +3721,6 @@ fn prepare_workspace_start(options: WorkspaceStartOptions) -> Result<WorkspaceSt
     } else {
         String::new()
     };
-    let session_id = new_session_id(&id);
-
     Ok(WorkspaceStartPlan::Start(DaemonOptions {
         id,
         session: options.session,
@@ -3602,6 +3736,7 @@ fn prepare_workspace_start(options: WorkspaceStartOptions) -> Result<WorkspaceSt
         runtime_dir,
         socket_path,
         xauthority_path,
+        clean_after_seconds: options.clean_after_seconds,
         permissions_source: options.permissions_source,
     }))
 }
@@ -3673,6 +3808,9 @@ fn daemon_command(options: &DaemonOptions, detached: bool) -> Result<Command> {
     }
     if options.user_acknowledged_hidden_workspace {
         daemon.arg("--ack-hidden-workspace");
+    }
+    if let Some(seconds) = options.clean_after_seconds {
+        daemon.arg("--clean-after").arg(seconds.to_string());
     }
     daemon
         .arg("--display")
@@ -3754,6 +3892,17 @@ fn client_terminal_socket_path(runtime: &Path, id: &str) -> PathBuf {
 /// `/tmp` fallback, so never follow a symlink or reuse a directory another user
 /// created or can write: either would let them swap sockets and auth files.
 fn create_private_runtime_dir(path: &Path) -> Result<()> {
+    verify_runtime_base(path)?;
+    create_private_dir(path, "workspace runtime directory")?;
+    Ok(())
+}
+
+/// ROOT and BASE above `path` exist, belong to this user, are real
+/// directories, and ROOT is private. Anything taken before the workspace
+/// directory exists, such as the cleanup lock, has to check these itself:
+/// ROOT may be the predictable `/tmp` fallback, where another user can plant a
+/// file for us to follow.
+fn verify_runtime_base(path: &Path) -> Result<()> {
     let base = path
         .parent()
         .context("workspace runtime directory has no parent")?;
@@ -3778,15 +3927,15 @@ fn create_private_runtime_dir(path: &Path) -> Result<()> {
             root.display()
         );
     }
-    for (dir, what) in [
-        (base, "workspace runtime base"),
-        (path, "workspace runtime directory"),
-    ] {
-        create_owned_private_dir(dir, what)?;
-        // Older releases created these with the process umask (often 0775).
-        fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_RUNTIME_DIR_MODE))
-            .with_context(|| format!("failed to set private permissions on {}", dir.display()))?;
-    }
+    create_private_dir(base, "workspace runtime base")?;
+    Ok(())
+}
+
+fn create_private_dir(dir: &Path, what: &str) -> Result<()> {
+    create_owned_private_dir(dir, what)?;
+    // Older releases created these with the process umask (often 0775).
+    fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_RUNTIME_DIR_MODE))
+        .with_context(|| format!("failed to set private permissions on {}", dir.display()))?;
     Ok(())
 }
 
@@ -9400,6 +9549,21 @@ fn empty_workspace_timeout_seconds(value: Option<&std::ffi::OsStr>) -> Result<u6
         })
 }
 
+/// `-1` keeps the runtime directory after the workspace stops, and that is the
+/// default. `0` removes it as soon as the workspace stops. Anything else is the
+/// number of seconds to wait first.
+pub fn parse_clean_after_seconds(value: &str) -> Result<Option<u64>> {
+    let seconds: i64 = value
+        .trim()
+        .parse()
+        .context("--clean-after must be -1 or a nonnegative number of seconds")?;
+    match seconds {
+        -1 => Ok(None),
+        seconds if seconds >= 0 => Ok(Some(seconds as u64)),
+        _ => bail!("--clean-after must be -1 or a nonnegative number of seconds"),
+    }
+}
+
 fn empty_workspace_expired(
     empty_since: &mut Option<Instant>,
     in_use: bool,
@@ -9515,6 +9679,26 @@ mod tests {
             start + timeout * 3,
             timeout
         ));
+    }
+
+    #[test]
+    fn clean_after_seconds_keeps_the_directory_unless_set() {
+        assert_eq!(parse_clean_after_seconds("-1").unwrap(), None);
+        assert_eq!(parse_clean_after_seconds("0").unwrap(), Some(0));
+        assert_eq!(parse_clean_after_seconds("90").unwrap(), Some(90));
+        assert!(parse_clean_after_seconds("-2").is_err());
+        assert!(parse_clean_after_seconds("soon").is_err());
+    }
+
+    #[test]
+    fn a_late_timer_leaves_a_restarted_runtime() {
+        let dir =
+            std::env::temp_dir().join(format!("agent-workspace-run-marker-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(WORKSPACE_RUN_FILE), "session-b\n").unwrap();
+        assert!(runtime_belongs_to_run(&dir, "session-b"));
+        assert!(!runtime_belongs_to_run(&dir, "session-a"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     // 2026-10-26: a note before the error hid GNOME's scale message.
