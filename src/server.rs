@@ -10358,14 +10358,29 @@ mod tests {
     async fn tools_list_keeps_legacy_wire_shape() {
         let result = tools_list_result("2025-06-18").await;
 
-        // Peers older than 2026-07-28 keep the legacy shape: rmcp strips
-        // `resultType`, while the cache fields stay as ignorable extras.
+        // Peers older than 2026-07-28 keep the legacy shape. rmcp 3.12
+        // omits resultType and the cache hints for those peers
+        // (modelcontextprotocol/rust-sdk#1470). Modern peers still get
+        // both cache fields; that contract is the test above.
         assert!(
             result.get("resultType").is_none(),
             "legacy peers should not receive resultType: {result}"
         );
-        assert_eq!(result["ttlMs"].as_u64(), Some(TOOLS_LIST_TTL_MS));
-        assert_eq!(result["cacheScope"], "private");
+        assert!(
+            result.get("ttlMs").is_none(),
+            "legacy peers should not receive ttlMs: {result}"
+        );
+        assert!(
+            result.get("cacheScope").is_none(),
+            "legacy peers should not receive cacheScope: {result}"
+        );
+        assert!(
+            result
+                .get("tools")
+                .and_then(|tools| tools.as_array())
+                .is_some_and(|tools| !tools.is_empty()),
+            "legacy tools/list should still return the tool set, got {result}"
+        );
     }
 
     #[tokio::test]
