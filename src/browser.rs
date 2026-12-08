@@ -1168,6 +1168,10 @@ pub struct BrowserTypeResult {
     pub method: String,
     /// Characters in the field after typing (passwords report only this).
     pub value_chars: usize,
+    /// The field reads back as the typed text. False when the page took
+    /// the text and reformatted it (masks, filters, maxlength): read the
+    /// field with workspace_browser_snapshot.
+    pub value_verified: bool,
     /// A submit event fired, a navigation started, or the fallback ran.
     pub submitted: bool,
     /// With submit=true: form_submitted (Enter fired the form's submit
@@ -1343,6 +1347,7 @@ fn type_locate_expression(request: &BrowserTypeRequest) -> String {
   }}
   if (!editable(element)) throw new Error("the " + element.tagName.toLowerCase() + " element does not take text");
   if (element.disabled || element.readOnly) throw new Error("the field is disabled or read-only");
+  window.__awRetypeOld = false;
   element.scrollIntoView({{ block: "center", inline: "center" }});
   element.focus();
   // clear selects the old text, so the typed text replaces it as trusted
@@ -1357,8 +1362,17 @@ fn type_locate_expression(request: &BrowserTypeRequest) -> String {
       selection.removeAllRanges();
       selection.addRange(range);
     }}
-  }} else if ("value" in element && typeof element.setSelectionRange === "function") {{
-    try {{ element.setSelectionRange(element.value.length, element.value.length); }} catch (_) {{}}
+  }} else if ("value" in element) {{
+    // Number and email fields have no caret API: select their text, and
+    // the typed text is inserted after a copy of it (retype_old below).
+    try {{
+      element.setSelectionRange(element.value.length, element.value.length);
+    }} catch (_) {{
+      if (element.value && typeof element.select === "function") {{
+        element.select();
+        window.__awRetypeOld = true;
+      }}
+    }}
   }} else {{
     const range = document.createRange();
     range.selectNodeContents(element);
@@ -1368,7 +1382,11 @@ fn type_locate_expression(request: &BrowserTypeRequest) -> String {
     selection.addRange(range);
   }}
   window.__awTypeTarget = element;
+  window.__awTypeBefore = String("value" in element ? element.value : element.innerText);
+  const retypeOld = window.__awRetypeOld === true;
+  window.__awRetypeOld = false;
   return {{
+    retype_old: retypeOld,
     match_kind: kind,
     tag_name: element.tagName.toLowerCase(),
     input_type: element.type || null,
@@ -1429,13 +1447,25 @@ fn submit_evidence(page: &mut PageSession, origin_before: f64) -> SubmitEvidence
 
 /// Does the field hold the typed text: exactly when it was cleared, at its
 /// end otherwise. Compares in the page, so the value never leaves it.
-fn type_result_ok(page: &mut PageSession, text: &str, clear: bool) -> Result<bool> {
+struct TypeCheck {
+    /// The field holds the typed text: exactly when cleared, at its end otherwise.
+    matches: bool,
+    /// The field holds what it held before typing.
+    unchanged: bool,
+}
+
+/// Compare the field with the typed text and with its value before typing,
+/// in the page, so the value never leaves it.
+fn type_check(page: &mut PageSession, text: &str, clear: bool) -> Result<TypeCheck> {
     let value = page.eval(&format!(
-        r#"(() => {{ const e = window.__awTypeTarget; if (!e || !e.isConnected) return false; const t = {text}; let v = String("value" in e ? e.value : e.innerText); if (!("value" in e)) v = v.replace(/\n+$/, ""); return {clear} ? v === t : v.endsWith(t); }})()"#,
+        r#"(() => {{ const e = window.__awTypeTarget; if (!e || !e.isConnected) return {{m: false, u: false}}; const t = {text}; const raw = String("value" in e ? e.value : e.innerText); const v = "value" in e ? raw : raw.replace(/\n+$/, ""); return {{m: {clear} ? v === t : v.endsWith(t), u: raw === window.__awTypeBefore}}; }})()"#,
         text = json_literal(Some(text)),
         clear = clear
     ))?;
-    Ok(value.as_bool().unwrap_or(false))
+    Ok(TypeCheck {
+        matches: value["m"] == true,
+        unchanged: value["u"] == true,
+    })
 }
 
 const TYPE_VALUE_CHARS: &str = r#"(() => { const e = window.__awTypeTarget; if (!e || !e.isConnected) return -1; return String("value" in e ? e.value : e.innerText).length; })()"#;
@@ -1492,26 +1522,45 @@ pub fn workspace_browser_type(
             }
             method = "cdp_backspace";
         }
+    } else if found["retype_old"] == true {
+        // The field's text is selected (no caret API): type it back first.
+        let old = page
+            .eval("window.__awTypeBefore")?
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        page.call(
+            "Input.insertText",
+            json!({"text": format!("{old}{}", request.text)}),
+        )?;
     } else {
         page.call("Input.insertText", json!({"text": request.text}))?;
     }
-    if !type_result_ok(&mut page, &request.text, request.clear)? && !request.text.is_empty() {
-        // The page ignored the inserted text: set the whole value the way
-        // frameworks expect (the native setter), then fire input and change.
+    let mut check = type_check(&mut page, &request.text, request.clear)?;
+    if !check.matches && check.unchanged && !request.text.is_empty() {
+        // The page ignored the inserted text entirely: set the whole value
+        // the way frameworks expect (the native setter), then fire input
+        // and change. Never when the field changed: a page that reformats
+        // what it gets (masks, filters, maxlength) would get a second copy.
         page.eval(&format!(
             r#"(() => {{ const e = window.__awTypeTarget; const t = {text}; const clear = {clear}; if ("value" in e) {{ const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e), "value"); const v = clear ? t : e.value + t; d && d.set ? d.set.call(e, v) : (e.value = v); e.dispatchEvent(new Event("input", {{ bubbles: true }})); e.dispatchEvent(new Event("change", {{ bubbles: true }})); }} else {{ if (clear) {{ document.execCommand("selectAll"); }} document.execCommand("insertText", false, t); }} return true; }})()"#,
             text = json_literal(Some(&request.text)),
             clear = request.clear
         ))?;
         method = "dom_value";
+        check = type_check(&mut page, &request.text, request.clear)?;
     }
-    if !type_result_ok(&mut page, &request.text, request.clear)? {
+    if !check.matches && check.unchanged && (!request.text.is_empty() || request.clear) {
         bail!(
-            "the field does not hold the typed text ({} characters{}) after typing; read it with workspace_browser_snapshot before retrying",
+            "the field did not change: the page did not take the {} typed characters{}",
             request.text.chars().count(),
-            if request.clear { ", replacing its old text" } else { "" }
+            if request.clear { " or the clear" } else { "" }
         );
     }
+    // A field that changed but does not read back as the typed text took
+    // it and reformatted it (a mask, a filter, a length limit): that is the
+    // page's own result, reported as unverified rather than typed again.
+    let value_verified = check.matches;
     let value_chars = page.eval(TYPE_VALUE_CHARS)?.as_i64().unwrap_or(-1).max(0) as usize;
     let mut navigated = false;
     let mut submitted = false;
@@ -1609,6 +1658,7 @@ pub fn workspace_browser_type(
         text_chars: request.text.chars().count(),
         method: method.to_string(),
         value_chars,
+        value_verified,
         submitted,
         submit_outcome,
         navigated,
@@ -1643,6 +1693,7 @@ pub(crate) fn browser_type_event_detail(response: &WorkspaceBrowserType) -> serd
         "selector": response.typed.as_ref().and_then(|typed| typed.selector.as_deref()),
         "tag_name": response.typed.as_ref().map(|typed| typed.tag_name.as_str()),
         "text_chars": response.typed.as_ref().map(|typed| typed.text_chars),
+        "value_verified": response.typed.as_ref().map(|typed| typed.value_verified),
         "submitted": response.typed.as_ref().map(|typed| typed.submitted),
         "submit_outcome": response.typed.as_ref().and_then(|typed| typed.submit_outcome.as_deref()),
         "title": response.target.as_ref().map(|target| target.title.as_str()),

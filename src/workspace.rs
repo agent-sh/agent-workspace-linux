@@ -4103,6 +4103,7 @@ fn metadata_only_browser_event_detail(
             "selector",
             "tag_name",
             "text_chars",
+            "value_verified",
             "submitted",
             "submit_outcome",
             "title",
