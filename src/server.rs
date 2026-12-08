@@ -4,6 +4,7 @@ use crate::atspi;
 use crate::browser;
 use crate::control::{self, McpControlMode};
 use crate::guardrails;
+use crate::guides;
 use crate::permissions::McpPermissionState;
 use crate::profile::{self, WorkspaceProfile};
 use crate::recipes;
@@ -294,6 +295,47 @@ impl AgentWorkspaceLinux {
 
 #[tool_router]
 impl AgentWorkspaceLinux {
+    #[tool(
+        name = "guide_list",
+        description = "List guides: Claude skills (a SKILL.md plus reference files) written for this user and computer, served over MCP for hosts that cannot install skills. Read from AGENT_WORKSPACE_GUIDES or ~/.local/share/agent-workspace-linux/guides, one folder per guide; this project's own skill is built in as agent-workspace-linux. Read the one that fits the request with guide_read before acting.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn guide_list(&self) -> Json<RecipeResult> {
+        let listed = guides::list();
+        Json(RecipeResult {
+            ok: true,
+            message: format!(
+                "{} guides",
+                listed["guides"].as_array().map(Vec::len).unwrap_or(0)
+            ),
+            dir: guides::dir(),
+            result: Some(listed),
+            recovery_hints: Vec::new(),
+        })
+    }
+
+    #[tool(
+        name = "guide_read",
+        description = "Read a guide's SKILL.md, or one of its files such as references/bulk-tools.md, from guide_list. Paths stay inside the guide's folder.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn guide_read(&self, Parameters(params): Parameters<GuideReadParams>) -> CallToolResult {
+        match guides::read(&params.name, params.file.as_deref()) {
+            Ok(text) => CallToolResult::success(vec![rmcp::model::ContentBlock::text(text)]),
+            Err(error) => batch_failure(error),
+        }
+    }
+
     #[tool(
         name = "workspace_guardrails",
         description = "Return machine-readable guardrails for workspace actions, including concise agent_rules with allowed, blocked, requires_ack, and exact_parameter fields plus detailed acknowledgement, dry-run, override, policy, and timeout rules.",
@@ -3348,7 +3390,7 @@ impl AgentWorkspaceLinux {
 
     #[tool(
         name = "recipe_save",
-        description = "Save or repair a recipe: a job that worked, so next time it is one call. Give steps, or from_events_since (with the workspace id) to take every step that succeeded after that event sequence, such as events_since from a workspace_batch result. Put {{name}} in steps where a value changes and list it in params (null means recipe_run must give it). Session-specific window_id, pid and generated app ids are stripped so the book works in a new workspace; target windows by title, class or launch name. Text a non-recordable batch typed was not logged and comes back as required params text_1, text_2, ... Fails when the recipe exists unless replace=true, which keeps its run counters.",
+        description = "Save or repair a recipe: a job that worked, so next time it is one call. Give steps, or from_events_since (with the workspace id) to take every step that succeeded after that event sequence, such as events_since from a workspace_batch result. Put {{name}} in steps where a value changes and list it in params (null means recipe_run must give it). Session-specific window_id, pid, generated app ids and page target ids are stripped so the book works in a new workspace; target windows by title, class or launch name. Steps logged with only such ids carry the window's class, plus the stable part of its title when that tells two windows of one app apart. Text a non-recordable batch typed was not logged and comes back as required params text_1, text_2, ... Fails when the recipe exists unless replace=true, which keeps its run counters.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -7712,6 +7754,28 @@ fn mcp_action_catalog() -> McpActionCatalog {
         ],
         tools: vec![
             mcp_action(
+                "guide_list",
+                "guide",
+                true,
+                false,
+                false,
+                true,
+                false,
+                "always_allowed",
+                "Lists guides (skills served over MCP) from the guides folder and the built-in one.",
+            ),
+            mcp_action(
+                "guide_read",
+                "guide",
+                true,
+                false,
+                false,
+                true,
+                false,
+                "always_allowed",
+                "Reads one guide file; paths stay inside the guide folder.",
+            ),
+            mcp_action(
                 "workspace_guardrails",
                 "control_plane",
                 true,
@@ -9530,6 +9594,15 @@ struct WorkspaceBatchParams {
     /// length is kept and recipe_save turns it into params.
     #[serde(default)]
     recordable: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct GuideReadParams {
+    /// Guide name from guide_list.
+    name: String,
+    /// File inside the guide, such as references/x.md; default SKILL.md.
+    #[serde(default)]
+    file: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]

@@ -13,6 +13,7 @@ mod browser;
 mod control;
 mod desktop;
 mod guardrails;
+mod guides;
 mod launch;
 mod permissions;
 mod profile;
