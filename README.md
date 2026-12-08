@@ -273,6 +273,8 @@ agent-workspace-linux workspace browser-snapshot --max-text-chars 2000
 
 `browser-navigate` and `browser-click` re-read the page after acting, so `target.url` and `target.title` describe the page you landed on. If that refresh fails, the response carries a warning rather than stale metadata.
 
+Over MCP, `workspace_browser_snapshot` also lists the page's fields and buttons, each with a CSS selector that matches it and only it. `workspace_browser_type` types into one of them, or into the focused field, with `clear` and `submit` (Enter, then the form's own submit). `workspace_browser_screenshot` captures the page through DevTools as an MCP image and a PNG path; `full_page=true` captures the whole page and `max_width` scales it down. Browser tools without `target_id`, `title_contains` or `url_contains` act on the page the workspace used or opened last.
+
 <details>
 <summary><b>Attaching your own CDP client</b></summary>
 
@@ -290,11 +292,21 @@ ws = websocket.create_connection(ws_debugger_url, suppress_origin=True)
 
 These tools are MCP-only and use the same step and recipe format as [agent-workspace-windows](https://github.com/agent-sh/agent-workspace-windows) and [agent-workspace-macos](https://github.com/agent-sh/agent-workspace-macos), so a recipe book moves between them.
 
-- **`workspace_batch`** runs a list of steps in one call and returns one screenshot at the end, as an MCP image and as a PNG path. Steps are objects such as `{"action":"click","x":412,"y":96}`, `{"action":"key","key":"s","modifiers":"ctrl"}`, `{"action":"type","text":"..."}`, `{"action":"wait_window","title_contains":"Save"}`, `{"action":"launch","command":"galculator","name":"calc","wait_window":true}` or `{"action":"ui_invoke","name":"OK"}`. Each result has its own time in ms. The batch stops at the first failing step unless `stop_on_error=false`, and before the next step when live control leaves active. Launch steps obey the app allowlist.
+- **`workspace_batch`** runs a list of steps in one call and returns one screenshot at the end, as an MCP image and as a PNG path. Steps are objects such as `{"action":"click","x":412,"y":96}`, `{"action":"key","key":"s","modifiers":"ctrl"}`, `{"action":"type","text":"..."}`, `{"action":"wait_window","title_contains":"Save"}`, `{"action":"launch","command":"galculator","name":"calc","wait_window":true}`, `{"action":"ui_invoke","name":"OK"}` or `{"action":"browser_type","selector":"#q","text":"...","submit":true}`. Browser steps are `open_browser`, `browser_navigate`, `browser_click`, `browser_type`, `browser_snapshot` and `browser_screenshot`. Each result has its own time in ms. The batch stops at the first failing step unless `stop_on_error=false`, and before the next step when live control leaves active. Launch steps obey the app allowlist.
 - **Recipes** are batches that worked, saved as JSON with `{{params}}`: `recipe_list`, `recipe_get`, `recipe_save`, `recipe_run` and `recipe_delete` (`confirm=true`). `recipe_save` takes `steps`, or `from_events_since` to keep every step that succeeded after an event sequence, such as the `events_since` a batch returns. Window ids, pids and generated app ids are stripped on save. `recipe_run` fills each `{{name}}` in one pass, counts runs, fails and fails in a row, and says how to repair a recipe that failed. The book is `~/.local/share/agent-workspace-linux/recipes`, or `AGENT_WORKSPACE_RECIPES`.
 - **Accessibility**: `workspace_ui_tree`, `workspace_ui_find` (name, name_contains, role, automation_id, index), `workspace_ui_read`, `workspace_ui_invoke` (the default action) and `workspace_ui_set_value` (text or number, read back). They use AT-SPI on the workspace's own accessibility bus, never your desktop's. Every backend starts that bus, so GTK 3, GTK 4 and Qt apps launched into the workspace expose their trees. xterm and other plain X11 apps have none; use clicks and keys there.
 
 Every batch and recipe step is logged as a `step` event. Its typed, pasted or set text is left out unless the batch has `recordable=true`. `recipe_save` turns text it did not log into required params (`text_1`, `text_2`, ...).
+
+| | Linux | [Windows](https://github.com/agent-sh/agent-workspace-windows) | [macOS](https://github.com/agent-sh/agent-workspace-macos) |
+|---|---|---|---|
+| Hidden desktop | Xvfb or a private Wayland compositor, six backends | A second Windows desktop | A virtual display |
+| Batches with one screenshot | `workspace_batch` | `workspace_batch` | `workspace_batch` |
+| Recipe book (same JSON) | `recipe_*` | `recipe_*` | `recipe_*` |
+| Accessibility | AT-SPI: `workspace_ui_*` | UI Automation: `workspace_ui_*` | AX: `workspace_ui_*` |
+| Workspace-owned browser | Chrome/Chromium over DevTools: open, navigate, snapshot, click, type, screenshot, search results | Chrome or Edge over DevTools | Chrome over DevTools |
+| Live viewer with pause and stop | GPUI viewer | Viewer window | Viewer window |
+| App allowlist | `--permissions` | Permissions file | Allow list |
 
 ## Security model
 
@@ -334,7 +346,7 @@ An empty workspace stops itself. When nothing has been running in it for 30 minu
 
 ## The skill
 
-The MCP exposes 93 tools. To keep them out of the agent's context, it ships a skill at [`skills/agent-workspace-linux/SKILL.md`](skills/agent-workspace-linux/SKILL.md). Only its short description stays loaded. When a task needs a background desktop or browser, the agent reads the skill, which routes it through the phases (orient, start, observe, act, stop) and loads tool schemas on demand.
+The MCP exposes 95 tools. To keep them out of the agent's context, it ships a skill at [`skills/agent-workspace-linux/SKILL.md`](skills/agent-workspace-linux/SKILL.md). Only its short description stays loaded. When a task needs a background desktop or browser, the agent reads the skill, which routes it through the phases (orient, start, observe, act, stop) and loads tool schemas on demand.
 
 `./install.sh` installs it to `~/.codex/skills/`. Use `--skills-dir ~/.claude/skills` for Claude.
 

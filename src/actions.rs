@@ -4,6 +4,7 @@
 //! is written to the workspace event log as a "step" event; text the step
 //! types, pastes or sets is stored only when the batch is recordable.
 use crate::atspi::{self, Scope, Selector, SetValue, Tree};
+use crate::browser;
 use crate::permissions::McpPermissionState;
 use crate::workspace::{
     self, EnvVar, IpcResponse, LaunchSpec, ScrollDirection, WorkspaceScreenshot, WorkspaceStatus,
@@ -44,6 +45,12 @@ pub const STEP_ACTIONS: &[&str] = &[
     "ui_focus",
     "ui_wait",
     "screenshot",
+    "open_browser",
+    "browser_navigate",
+    "browser_click",
+    "browser_snapshot",
+    "browser_type",
+    "browser_screenshot",
 ];
 
 /// What every step of one batch shares.
@@ -501,6 +508,176 @@ fn launch_spec(step: &Value) -> Result<LaunchSpec> {
             _ => Vec::new(),
         },
     })
+}
+
+/// The browser and page a browser step names. Without one, the page the
+/// workspace used or opened last.
+struct BrowserPick {
+    app_id: Option<String>,
+    user_data_dir: Option<PathBuf>,
+    target_id: Option<String>,
+    title_contains: Option<String>,
+    url_contains: Option<String>,
+    timeout_ms: Option<u64>,
+}
+
+fn browser_pick(step: &Value) -> BrowserPick {
+    let string = |key: &str| {
+        text(step, key)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    BrowserPick {
+        app_id: string("app_id").or_else(|| string("app")),
+        user_data_dir: string("user_data_dir").map(PathBuf::from),
+        target_id: string("target_id"),
+        title_contains: string("title_contains"),
+        url_contains: string("url_contains"),
+        timeout_ms: int(step, "timeout_ms").map(|ms| ms.clamp(0, 120_000) as u64),
+    }
+}
+
+/// A browser tool response without the fields meant for a whole MCP reply.
+fn browser_detail(value: impl serde::Serialize) -> Result<Value> {
+    let mut value = serde_json::to_value(value)?;
+    if let Some(object) = value.as_object_mut() {
+        for key in [
+            "agent_mode",
+            "target_handles",
+            "recovery_hints",
+            "ok",
+            "message",
+            "id",
+        ] {
+            object.remove(key);
+        }
+    }
+    Ok(value)
+}
+
+fn run_browser_step(env: &Env<'_>, action: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
+    let id = env.id;
+    let pick = browser_pick(step);
+    let max_text_chars = int(step, "max_text_chars").map(|chars| chars.clamp(0, 200_000) as usize);
+    let wait_ms = int(step, "wait_ms").map(|ms| ms.clamp(0, 30_000) as u64);
+    match action {
+        "open_browser" => {
+            let plan = browser::workspace_browser_open_plan(
+                id,
+                text(step, "browser_path").map(PathBuf::from),
+                pick.user_data_dir,
+                text(step, "url").map(str::to_string),
+            )?;
+            env.permissions.validate_launch_spec(&plan.spec)?;
+            let opened = browser::workspace_open_browser(
+                id,
+                plan,
+                flag(step, "wait_window").unwrap_or(true),
+                None,
+                pick.timeout_ms,
+            )?;
+            Ok(json!({
+                "app_id": opened.app_id,
+                "url": opened.url,
+                "user_data_dir": opened.user_data_dir,
+                "browser_target_ids": opened.targets.as_ref().map(|targets| targets.browser_target_ids.clone()),
+            }))
+        }
+        "browser_navigate" => {
+            let url = text(step, "url").ok_or_else(|| anyhow!("browser_navigate needs \"url\""))?;
+            browser_detail(browser::workspace_browser_navigate(
+                id,
+                pick.app_id,
+                pick.user_data_dir,
+                pick.target_id,
+                pick.title_contains,
+                pick.url_contains,
+                url.to_string(),
+                wait_ms,
+                flag(step, "snapshot").unwrap_or(false),
+                max_text_chars,
+                pick.timeout_ms,
+            )?)
+        }
+        "browser_click" => browser_detail(browser::workspace_browser_click(
+            id,
+            pick.app_id,
+            pick.user_data_dir,
+            pick.target_id,
+            pick.title_contains,
+            pick.url_contains,
+            text(step, "selector").map(str::to_string),
+            text(step, "text").map(str::to_string),
+            int(step, "viewport_x").map(|x| x as i32),
+            int(step, "viewport_y").map(|y| y as i32),
+            wait_ms,
+            flag(step, "snapshot").unwrap_or(false),
+            max_text_chars,
+            pick.timeout_ms,
+        )?),
+        "browser_snapshot" => browser_detail(browser::workspace_browser_snapshot(
+            id,
+            pick.app_id,
+            pick.user_data_dir,
+            pick.target_id,
+            pick.title_contains,
+            pick.url_contains,
+            max_text_chars,
+            pick.timeout_ms,
+        )?),
+        "browser_type" => {
+            let request = browser::BrowserTypeRequest {
+                selector: text(step, "selector").map(str::to_string),
+                viewport_x: int(step, "viewport_x").map(|x| x as i32),
+                viewport_y: int(step, "viewport_y").map(|y| y as i32),
+                text: text(step, "text").unwrap_or("").to_string(),
+                clear: flag(step, "clear").unwrap_or(false),
+                submit: flag(step, "submit").unwrap_or(false),
+                wait_ms,
+                snapshot: flag(step, "snapshot"),
+                max_text_chars,
+            };
+            browser_detail(browser::workspace_browser_type(
+                id,
+                pick.app_id,
+                pick.user_data_dir,
+                pick.target_id,
+                pick.title_contains,
+                pick.url_contains,
+                request,
+                pick.timeout_ms,
+            )?)
+        }
+        "browser_screenshot" => {
+            let shot = browser::workspace_browser_screenshot(
+                id,
+                pick.app_id,
+                pick.user_data_dir,
+                pick.target_id,
+                pick.title_contains,
+                pick.url_contains,
+                flag(step, "full_page").unwrap_or(false),
+                int(step, "max_width").map(|width| width.clamp(64, 20_000) as u32),
+                pick.timeout_ms,
+            )?;
+            let bytes = std::fs::metadata(&shot.path)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            ctx.shots.push(WorkspaceScreenshot {
+                path: shot.path.clone(),
+                width: shot.width,
+                height: shot.height,
+                format: "png".to_string(),
+                bytes,
+                captured_at_unix: crate::recipes::now(),
+                source: Default::default(),
+                target: Default::default(),
+                window_id: None,
+            });
+            browser_detail(shot)
+        }
+        other => bail!("unknown browser action {other:?}"),
+    }
 }
 
 /// Execute one step. Returns a small JSON detail on success.
@@ -1022,6 +1199,8 @@ pub fn run(env: &Env<'_>, step: &Value, ctx: &mut Ctx) -> Result<Value> {
             ctx.shots.push(shot);
             detail
         }
+        "open_browser" | "browser_navigate" | "browser_click" | "browser_snapshot"
+        | "browser_type" | "browser_screenshot" => run_browser_step(env, &action, step, ctx)?,
         other => bail!(
             "unknown action {other:?}; actions: {}",
             STEP_ACTIONS.join(", ")

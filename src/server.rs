@@ -1826,6 +1826,85 @@ impl AgentWorkspaceLinux {
     }
 
     #[tool(
+        name = "workspace_browser_type",
+        description = "Type text into a field of a workspace-owned Chrome/Chromium page through Chrome DevTools: Input.insertText into the element found by CSS selector (workspace_browser_snapshot lists fields with unique selectors), by viewport_x/viewport_y, or the focused element, with a DOM value fallback for pages that ignore inserted text. clear=true empties the field first; submit=true presses Enter and submits the field's form, then waits for the new page. Without target_id, title_contains or url_contains it types into the page the workspace used or opened last. The event log keeps only the length of the text unless recordable=true. Mutates only the workspace browser; ask before submitting forms that act in the real world (orders, messages, account changes).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    fn workspace_browser_type(
+        &self,
+        Parameters(params): Parameters<WorkspaceBrowserTypeParams>,
+    ) -> Json<WorkspaceStepResult> {
+        let id = params
+            .id
+            .clone()
+            .unwrap_or_else(|| DEFAULT_WORKSPACE_ID.to_string());
+        let step = params.to_step();
+        let env = actions::Env {
+            id: &id,
+            permissions: &self.permissions,
+            recordable: params.recordable,
+        };
+        Json(step_result(
+            self.enforce_agent_mutation("workspace_browser_type")
+                .and_then(|_| actions::run_logged(&env, 0, &step, &mut actions::Ctx::default())),
+        ))
+    }
+
+    #[tool(
+        name = "workspace_browser_screenshot",
+        description = "Capture a workspace-owned Chrome/Chromium page through Chrome DevTools (Page.captureScreenshot), returned as an MCP image and a PNG path. Captures the page viewport; full_page=true captures the whole page clipped to its content size (up to 16384 CSS pixels tall). max_width scales the image down. The page needs no visible window. Without target_id, title_contains or url_contains it captures the page the workspace used or opened last. scale is image pixels per page CSS pixel: divide image coordinates by it for workspace_browser_click viewport_x/viewport_y.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    fn workspace_browser_screenshot(
+        &self,
+        Parameters(params): Parameters<WorkspaceBrowserScreenshotParams>,
+    ) -> CallToolResult {
+        let id = params
+            .id
+            .unwrap_or_else(|| DEFAULT_WORKSPACE_ID.to_string());
+        match browser::workspace_browser_screenshot(
+            &id,
+            params.app_id,
+            params.user_data_dir,
+            params.target_id,
+            params.title_contains,
+            params.url_contains,
+            params.full_page,
+            params.max_width,
+            params.timeout_ms,
+        ) {
+            Ok(shot) => {
+                let image = png_for_client(&shot.path, None);
+                let mut report = serde_json::to_value(&shot).unwrap_or_default();
+                report["agent_mode"] =
+                    serde_json::to_value(build_agent_mode_summary(self.headless))
+                        .unwrap_or_default();
+                let mut result = CallToolResult::structured(report);
+                match image {
+                    Ok((data, _, _)) => result
+                        .content
+                        .push(rmcp::model::ContentBlock::image(data, "image/png")),
+                    Err(error) => result.content.push(rmcp::model::ContentBlock::text(format!(
+                        "image not attached: {error:#}"
+                    ))),
+                }
+                result
+            }
+            Err(error) => batch_failure(error),
+        }
+    }
+
+    #[tool(
         name = "workspace_list_windows",
         description = "List windows inside an agent workspace, optionally filtering by title/class/pid/app. By default this returns visible windows; set include_hidden=true to include minimized/hidden windows with visibility metadata.",
         annotations(
@@ -3055,7 +3134,7 @@ impl AgentWorkspaceLinux {
 
     #[tool(
         name = "workspace_batch",
-        description = "Run several steps in one call inside an agent workspace and get one screenshot at the end, returned as an image as well as a PNG path. The fast way to work: look once, plan 3-15 steps you are sure of, run them here, look at the result. Each step is an object with \"action\" and its fields: click, double_click, right_click, move (x, y), drag (x, y, to_x, to_y), scroll (x, y, direction+amount or clicks, negative is down), key (key, modifiers \"ctrl+shift\", repeat), keys (a run of single keys), type (text), paste (text), set_text (text, into the focused field), wait (ms), wait_window and wait_window_gone (title_contains, class_contains, app, timeout_ms), focus_window, move_window (x, y), resize_window (width, height), maximize_window, close_window, launch (command, args, name, wait_window), ui_find, ui_invoke, ui_set_value (value), ui_read, ui_focus, ui_wait (name, name_contains, role, automation_id, index), screenshot. Steps that target a window take \"window\": {\"title_contains\": ...} or window_id, title_contains, class_contains, app (launch name or app id) or pid on the step; keyboard and ui steps without one use the previous step's window, pointer steps use workspace coordinates. Stops at the first failing step unless stop_on_error=false, and stops before the next step when live control leaves active. Every step is logged as a step event, so a batch that worked can be saved with recipe_save from_events_since; typed, pasted and set text is logged only when recordable=true.",
+        description = "Run several steps in one call inside an agent workspace and get one screenshot at the end, returned as an image as well as a PNG path. The fast way to work: look once, plan 3-15 steps you are sure of, run them here, look at the result. Each step is an object with \"action\" and its fields: click, double_click, right_click, move (x, y), drag (x, y, to_x, to_y), scroll (x, y, direction+amount or clicks, negative is down), key (key, modifiers \"ctrl+shift\", repeat), keys (a run of single keys), type (text), paste (text), set_text (text, into the focused field), wait (ms), wait_window and wait_window_gone (title_contains, class_contains, app, timeout_ms), focus_window, move_window (x, y), resize_window (width, height), maximize_window, close_window, launch (command, args, name, wait_window), ui_find, ui_invoke, ui_set_value (value), ui_read, ui_focus, ui_wait (name, name_contains, role, automation_id, index), screenshot, and browser steps open_browser (url), browser_navigate (url), browser_click (selector, text or viewport_x/viewport_y), browser_type (selector, text, clear, submit), browser_snapshot and browser_screenshot (full_page, max_width), which take target_id, title_contains or url_contains for the page and otherwise use the page used or opened last. Steps that target a window take \"window\": {\"title_contains\": ...} or window_id, title_contains, class_contains, app (launch name or app id) or pid on the step; keyboard and ui steps without one use the previous step's window, pointer steps use workspace coordinates. Stops at the first failing step unless stop_on_error=false, and stops before the next step when live control leaves active. Every step is logged as a step event, so a batch that worked can be saved with recipe_save from_events_since; typed, pasted and set text is logged only when recordable=true.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -3540,7 +3619,7 @@ Workspaces are not sandboxes: launched apps run as the user with the user's file
 Use mcp_control_update only when the user or controlling UI asks to switch active/read_only/paused; when reactivating from read_only or paused to active, pass confirmed_user_request=true only after explicit user or controlling UI approval. read_only and paused block mutating agent actions while preserving inspection and safety stop. \
 workspace_start and workspace_open_profile are host-visible/open-world by default because non-headless sessions with workspace_doctor.ready_for_host_viewer=true auto-open the GPUI monitor; pass open_viewer=false only when the user or embedding host explicitly wants no monitor. \
 Use workspace_open_browser to launch workspace-owned Chrome/Chromium with --user-data-dir and loopback DevTools flags before browser navigation, snapshots, search extraction, or browser clicks. Use workspace_browser_click for CSS selector, visible text, or page viewport-coordinate clicks. Use workspace_run_in_terminal for TUI apps, then workspace_terminal_read for exact pane text and workspace_terminal_input for batched focus-independent keys/text. \
-workspace_open_viewer is host-visible and open-world; it can launch the GPUI monitor unless this MCP process was started with --headless or workspace_doctor reports ready_for_host_viewer=false, in which case it must run without host-visible UI. Use workspace_list_viewers and workspace_close_viewer for repo-owned GPUI viewer lifecycle control when compositor/window automation cannot see or close the viewer; workspace_close_viewer only signals registered viewer pids whose command line still matches the registry entry, and dry_run=true previews the close. Use workspace_guardrails to inspect acknowledgement, dry-run, explicit override, timeout-termination, and workspace-scope rules for UI approval flows. Use workspace_doctor to check runtime readiness and viewer host-display readiness. Use profile_list/profile_get/profile_check/profile_validate/profile_template/profile_put/profile_import/profile_export/profile_delete to manage saved environment profiles. Use profile_validate to preflight a local JSON profile file without saving it. Use profile_export to return a saved profile and optionally write it to output_path; set replace=true only when intentionally overwriting an existing file. Use profile_put with dry_run=true to preview whether a profile would be created, replaced, or rejected without writing. Use profile_import when the UI has a local JSON file path instead of an already parsed profile object. Use profile_delete with dry_run=true to return the saved profile without deleting it. profile_template can generate starter JSON such as project-dev, chrome, and browser-session before saving with profile_put. browser-session requires user_data_dir and is intended only for explicitly user-approved browser data directories. profile_check preflights acknowledgement requirements and warnings before workspace_start. Preview scope matters: workspace_start dry_run=true and workspace_open_profile dry_run=true are pre-daemon approval previews that do not create runtime state; workspace_launch_app, workspace_run_app, workspace_run_profile_setup, and workspace_launch_profile_apps dry_run=true are daemon-attached previews and require an already running workspace. Dry-run preview responses include an approval bundle when acknowledgement UI data is available. workspace_start requires acknowledge_hidden_workspace=true before creating a new hidden agent-controlled environment. Pass purpose when a human-readable reason should be shown in workspace_status and the start event. workspace_status reports live daemon state, including the profile that started the workspace. Use workspace_manifest to inspect saved manifest state from disk for live or stopped workspaces without contacting the workspace daemon. Use workspace_artifacts to inventory saved runtime files such as manifest, event log, daemon logs, app logs, and screenshots when present; set existing_only=true when only present paths are needed. Use workspace_ipc_info to verify daemon IPC protocol metadata, transport, framing, encoding, and socket path. Use workspace_env to get DISPLAY, XAUTHORITY, runtime directory, and control socket values for external tools that need to attach to the hidden workspace. Use workspace_list to discover known/running workspaces and workspace_cleanup_stale with dry_run=true to preview unreachable runtime directories and verified orphan process cleanup before deletion. Use workspace_list_apps to inspect launched apps, including named apps and running/stopped state; it can read the saved app snapshot after a workspace has stopped. Use workspace_browser_targets after launching Chrome/Chromium with --remote-debugging-port=0 to discover workspace-owned page targets, workspace_browser_snapshot to read page title/text/links, and workspace_browser_navigate to change the workspace browser page without using the host Chrome bridge or external browser automation. App action and log-read responses include the directly affected app in the top-level apps field when available. Use workspace_open_profile to start a profile-backed workspace, optionally wait for setup, and open startup apps after setup succeeds in one call. Use workspace_start before launching apps manually. workspace_launch_profile_apps opens startup apps declared by the selected profile. workspace_run_app is the preferred one-shot helper for QA commands that should return stdout/stderr; set kill_on_timeout=true to terminate timed-out commands. workspace_wait_app also accepts kill_on_timeout=true to terminate an already launched app when its wait timeout elapses. workspace_launch_app and workspace_run_app accept optional names, workspace_list_apps can filter by app name or running pid or app_id, and named apps can be referenced anywhere an app target is accepted, including logs, waits, kill dry-runs, kills, and window app_id filters. workspace_launch_app, workspace_run_profile_setup, workspace_focus_window, workspace_focus_matching_window, workspace_close_window, workspace_close_matching_window, workspace_move_window, workspace_resize_window, workspace_raise_window, workspace_minimize_window, workspace_show_window, workspace_click, workspace_click_window, workspace_move_pointer, workspace_move_pointer_window, workspace_drag, workspace_drag_window, workspace_scroll, workspace_scroll_window, workspace_key, workspace_key_window, workspace_type_text, workspace_type_window, workspace_set_clipboard, workspace_get_clipboard, workspace_paste_text, and workspace_paste_window run only inside the agent workspace; they do not target the user's host desktop. Use workspace_wait_window, workspace_active_window, workspace_pointer, workspace_observe, workspace_focus_matching_window, workspace_move_window, workspace_resize_window, workspace_raise_window, workspace_minimize_window, workspace_show_window, workspace_click_window, workspace_move_pointer_window, workspace_drag_window, workspace_scroll_window, workspace_key_window, workspace_type_window, or workspace_paste_window after launching GUI apps. Prefer window-targeted tools when acting on a specific app window rather than the workspace root or current focus. Window match filters accept title_contains, class_contains, pid, or app_id; class_contains matches wm_class and wm_instance. Use workspace_move_window, workspace_resize_window, workspace_raise_window, workspace_minimize_window, and workspace_show_window to arrange app windows before screenshots or repeated QA interactions. workspace_show_window match filters include hidden windows, so it can restore minimized apps by title/class/pid/app without first listing its raw X11 id. Use workspace_list_windows with title_contains, class_contains, pid, or app_id filters to inspect specific current app windows. Use workspace_list_windows or workspace_observe with include_hidden=true when a minimized or hidden app needs to be found again; returned windows include wm_class, wm_instance, and app_id when X11/process metadata is available. Use workspace_paste_text or workspace_paste_window when inserting long text is more reliable than synthetic typing. Use workspace_run_profile_setup with wait=true when setup command completion matters; set kill_on_timeout=true to clean up timed-out setup commands. Use workspace_status or workspace_observe when a full live app snapshot is useful. Use workspace_observe, workspace_screenshot, workspace_screenshot_window, workspace_list_apps, workspace_browser_targets, workspace_browser_snapshot, workspace_list_windows, workspace_active_window, workspace_pointer, workspace_wait_app, workspace_read_app_log, workspace_get_clipboard, and workspace_events to inspect the workspace before acting. For incremental event polling, pass workspace_events since_sequence with the last seen event sequence. workspace_screenshot_window captures a specific app window by id/title/class/pid/app filters. workspace_read_app_log can read saved stdout/stderr after a workspace has stopped when its manifest remains on disk. workspace_events records IPC activity without storing raw typed text, raw clipboard-set text, or raw pasted text, and can read saved event history after a workspace has stopped. workspace_close_window, workspace_close_matching_window, workspace_kill_app, workspace_minimize_window, and workspace_show_window affect only workspace-local windows/apps. workspace_close_window and workspace_close_matching_window with dry_run=true resolve the targeted window without closing it. workspace_kill_app with dry_run=true resolves the matched app without terminating it. workspace_stop with dry_run=true previews currently running apps without stopping; without dry_run it terminates the workspace and apps launched inside it, then waits for the daemon IPC socket to close. Use workspace_batch to run several steps (input, window, launch, ui_* and screenshot) in one call with one screenshot at the end, returned as an image; check recipe_list at the start of a task, run a matching recipe with recipe_run, and save a job that worked with recipe_save from_events_since. Use workspace_ui_tree, workspace_ui_find and workspace_ui_read to read GTK and Qt apps through the workspace's own AT-SPI bus, and workspace_ui_invoke and workspace_ui_set_value to press elements and set text without moving the pointer."
+workspace_open_viewer is host-visible and open-world; it can launch the GPUI monitor unless this MCP process was started with --headless or workspace_doctor reports ready_for_host_viewer=false, in which case it must run without host-visible UI. Use workspace_list_viewers and workspace_close_viewer for repo-owned GPUI viewer lifecycle control when compositor/window automation cannot see or close the viewer; workspace_close_viewer only signals registered viewer pids whose command line still matches the registry entry, and dry_run=true previews the close. Use workspace_guardrails to inspect acknowledgement, dry-run, explicit override, timeout-termination, and workspace-scope rules for UI approval flows. Use workspace_doctor to check runtime readiness and viewer host-display readiness. Use profile_list/profile_get/profile_check/profile_validate/profile_template/profile_put/profile_import/profile_export/profile_delete to manage saved environment profiles. Use profile_validate to preflight a local JSON profile file without saving it. Use profile_export to return a saved profile and optionally write it to output_path; set replace=true only when intentionally overwriting an existing file. Use profile_put with dry_run=true to preview whether a profile would be created, replaced, or rejected without writing. Use profile_import when the UI has a local JSON file path instead of an already parsed profile object. Use profile_delete with dry_run=true to return the saved profile without deleting it. profile_template can generate starter JSON such as project-dev, chrome, and browser-session before saving with profile_put. browser-session requires user_data_dir and is intended only for explicitly user-approved browser data directories. profile_check preflights acknowledgement requirements and warnings before workspace_start. Preview scope matters: workspace_start dry_run=true and workspace_open_profile dry_run=true are pre-daemon approval previews that do not create runtime state; workspace_launch_app, workspace_run_app, workspace_run_profile_setup, and workspace_launch_profile_apps dry_run=true are daemon-attached previews and require an already running workspace. Dry-run preview responses include an approval bundle when acknowledgement UI data is available. workspace_start requires acknowledge_hidden_workspace=true before creating a new hidden agent-controlled environment. Pass purpose when a human-readable reason should be shown in workspace_status and the start event. workspace_status reports live daemon state, including the profile that started the workspace. Use workspace_manifest to inspect saved manifest state from disk for live or stopped workspaces without contacting the workspace daemon. Use workspace_artifacts to inventory saved runtime files such as manifest, event log, daemon logs, app logs, and screenshots when present; set existing_only=true when only present paths are needed. Use workspace_ipc_info to verify daemon IPC protocol metadata, transport, framing, encoding, and socket path. Use workspace_env to get DISPLAY, XAUTHORITY, runtime directory, and control socket values for external tools that need to attach to the hidden workspace. Use workspace_list to discover known/running workspaces and workspace_cleanup_stale with dry_run=true to preview unreachable runtime directories and verified orphan process cleanup before deletion. Use workspace_list_apps to inspect launched apps, including named apps and running/stopped state; it can read the saved app snapshot after a workspace has stopped. Use workspace_browser_targets after launching Chrome/Chromium with --remote-debugging-port=0 to discover workspace-owned page targets, workspace_browser_snapshot to read page title/text/links, and workspace_browser_navigate to change the workspace browser page without using the host Chrome bridge or external browser automation. App action and log-read responses include the directly affected app in the top-level apps field when available. Use workspace_open_profile to start a profile-backed workspace, optionally wait for setup, and open startup apps after setup succeeds in one call. Use workspace_start before launching apps manually. workspace_launch_profile_apps opens startup apps declared by the selected profile. workspace_run_app is the preferred one-shot helper for QA commands that should return stdout/stderr; set kill_on_timeout=true to terminate timed-out commands. workspace_wait_app also accepts kill_on_timeout=true to terminate an already launched app when its wait timeout elapses. workspace_launch_app and workspace_run_app accept optional names, workspace_list_apps can filter by app name or running pid or app_id, and named apps can be referenced anywhere an app target is accepted, including logs, waits, kill dry-runs, kills, and window app_id filters. workspace_launch_app, workspace_run_profile_setup, workspace_focus_window, workspace_focus_matching_window, workspace_close_window, workspace_close_matching_window, workspace_move_window, workspace_resize_window, workspace_raise_window, workspace_minimize_window, workspace_show_window, workspace_click, workspace_click_window, workspace_move_pointer, workspace_move_pointer_window, workspace_drag, workspace_drag_window, workspace_scroll, workspace_scroll_window, workspace_key, workspace_key_window, workspace_type_text, workspace_type_window, workspace_set_clipboard, workspace_get_clipboard, workspace_paste_text, and workspace_paste_window run only inside the agent workspace; they do not target the user's host desktop. Use workspace_wait_window, workspace_active_window, workspace_pointer, workspace_observe, workspace_focus_matching_window, workspace_move_window, workspace_resize_window, workspace_raise_window, workspace_minimize_window, workspace_show_window, workspace_click_window, workspace_move_pointer_window, workspace_drag_window, workspace_scroll_window, workspace_key_window, workspace_type_window, or workspace_paste_window after launching GUI apps. Prefer window-targeted tools when acting on a specific app window rather than the workspace root or current focus. Window match filters accept title_contains, class_contains, pid, or app_id; class_contains matches wm_class and wm_instance. Use workspace_move_window, workspace_resize_window, workspace_raise_window, workspace_minimize_window, and workspace_show_window to arrange app windows before screenshots or repeated QA interactions. workspace_show_window match filters include hidden windows, so it can restore minimized apps by title/class/pid/app without first listing its raw X11 id. Use workspace_list_windows with title_contains, class_contains, pid, or app_id filters to inspect specific current app windows. Use workspace_list_windows or workspace_observe with include_hidden=true when a minimized or hidden app needs to be found again; returned windows include wm_class, wm_instance, and app_id when X11/process metadata is available. Use workspace_paste_text or workspace_paste_window when inserting long text is more reliable than synthetic typing. Use workspace_run_profile_setup with wait=true when setup command completion matters; set kill_on_timeout=true to clean up timed-out setup commands. Use workspace_status or workspace_observe when a full live app snapshot is useful. Use workspace_observe, workspace_screenshot, workspace_screenshot_window, workspace_list_apps, workspace_browser_targets, workspace_browser_snapshot, workspace_list_windows, workspace_active_window, workspace_pointer, workspace_wait_app, workspace_read_app_log, workspace_get_clipboard, and workspace_events to inspect the workspace before acting. For incremental event polling, pass workspace_events since_sequence with the last seen event sequence. workspace_screenshot_window captures a specific app window by id/title/class/pid/app filters. workspace_read_app_log can read saved stdout/stderr after a workspace has stopped when its manifest remains on disk. workspace_events records IPC activity without storing raw typed text, raw clipboard-set text, or raw pasted text, and can read saved event history after a workspace has stopped. workspace_close_window, workspace_close_matching_window, workspace_kill_app, workspace_minimize_window, and workspace_show_window affect only workspace-local windows/apps. workspace_close_window and workspace_close_matching_window with dry_run=true resolve the targeted window without closing it. workspace_kill_app with dry_run=true resolves the matched app without terminating it. workspace_stop with dry_run=true previews currently running apps without stopping; without dry_run it terminates the workspace and apps launched inside it, then waits for the daemon IPC socket to close. Use workspace_batch to run several steps (input, window, launch, ui_* and screenshot) in one call with one screenshot at the end, returned as an image; check recipe_list at the start of a task, run a matching recipe with recipe_run, and save a job that worked with recipe_save from_events_since. Use workspace_ui_tree, workspace_ui_find and workspace_ui_read to read GTK and Qt apps through the workspace's own AT-SPI bus, and workspace_ui_invoke and workspace_ui_set_value to press elements and set text without moving the pointer. In the workspace browser, workspace_browser_snapshot lists fields with unique selectors, workspace_browser_type types into them and workspace_browser_screenshot returns the page as an image."
 )]
 impl ServerHandler for AgentWorkspaceLinux {
     // overridden so advertised tool schemas pass strict validators — the macro
@@ -8927,6 +9006,42 @@ fn mcp_action_catalog() -> McpActionCatalog {
                 "Use to show what the safety stop would terminate.",
             ),
             mcp_action(
+                "workspace_browser_type",
+                "browser",
+                false,
+                true,
+                false,
+                false,
+                true,
+                "blocked_when_not_active",
+                "Types into a workspace browser page field through DevTools; submit=true submits its form. The event log keeps only the text length unless recordable=true.",
+            )
+            .with_parameter_note(
+                "submit",
+                "true",
+                "Presses Enter and submits the field's form, which can act on a real site.",
+                "Blocked unless live control is active.",
+                "Ask before submitting orders, messages, payments or account changes.",
+            )
+            .with_parameter_note(
+                "recordable",
+                "true",
+                "Stores the typed text in the workspace event log.",
+                "No live-control change.",
+                "Only for text that is not secret and that the user wants in a recipe.",
+            ),
+            mcp_action(
+                "workspace_browser_screenshot",
+                "browser",
+                true,
+                false,
+                false,
+                false,
+                false,
+                "observation_allowed",
+                "Captures a workspace browser page through DevTools as an image and a PNG in the workspace runtime directory.",
+            ),
+            mcp_action(
                 "workspace_batch",
                 "input",
                 false,
@@ -10051,6 +10166,127 @@ struct WorkspaceBrowserClickParams {
     snapshot: bool,
     #[serde(default)]
     max_text_chars: Option<usize>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+struct WorkspaceBrowserTypeParams {
+    #[serde(default)]
+    id: Option<String>,
+    /// Browser app id or name from workspace_open_browser.
+    #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    user_data_dir: Option<PathBuf>,
+    /// Page target id; default the page used or opened last.
+    #[serde(default)]
+    target_id: Option<String>,
+    #[serde(default)]
+    title_contains: Option<String>,
+    #[serde(default)]
+    url_contains: Option<String>,
+    /// CSS selector of the field, such as one workspace_browser_snapshot lists.
+    #[serde(default)]
+    selector: Option<String>,
+    /// Page viewport point of the field, instead of a selector.
+    #[serde(default)]
+    viewport_x: Option<i32>,
+    #[serde(default)]
+    viewport_y: Option<i32>,
+    /// The text to type. Without selector or viewport point it goes to the focused field.
+    #[serde(default)]
+    text: String,
+    /// Empty the field first.
+    #[serde(default)]
+    clear: bool,
+    /// Press Enter and submit the field's form, then wait for the new page.
+    #[serde(default)]
+    submit: bool,
+    #[serde(default)]
+    wait_ms: Option<u64>,
+    /// Return a page snapshot (default: only after submit).
+    #[serde(default)]
+    snapshot: Option<bool>,
+    #[serde(default)]
+    max_text_chars: Option<usize>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+    /// Keep the typed text in the workspace event log (default: its length only).
+    #[serde(default)]
+    recordable: bool,
+}
+
+impl WorkspaceBrowserTypeParams {
+    fn to_step(&self) -> serde_json::Value {
+        let mut step = serde_json::json!({"action": "browser_type", "text": self.text});
+        for (key, value) in [
+            ("app_id", self.app_id.clone()),
+            ("target_id", self.target_id.clone()),
+            ("title_contains", self.title_contains.clone()),
+            ("url_contains", self.url_contains.clone()),
+            ("selector", self.selector.clone()),
+            (
+                "user_data_dir",
+                self.user_data_dir
+                    .as_ref()
+                    .map(|dir| dir.display().to_string()),
+            ),
+        ] {
+            if let Some(value) = value {
+                step[key] = value.into();
+            }
+        }
+        for (key, value) in [
+            ("viewport_x", self.viewport_x),
+            ("viewport_y", self.viewport_y),
+        ] {
+            if let Some(value) = value {
+                step[key] = value.into();
+            }
+        }
+        if self.clear {
+            step["clear"] = true.into();
+        }
+        if self.submit {
+            step["submit"] = true.into();
+        }
+        if let Some(snapshot) = self.snapshot {
+            step["snapshot"] = snapshot.into();
+        }
+        if let Some(ms) = self.wait_ms {
+            step["wait_ms"] = ms.into();
+        }
+        if let Some(chars) = self.max_text_chars {
+            step["max_text_chars"] = chars.into();
+        }
+        if let Some(ms) = self.timeout_ms {
+            step["timeout_ms"] = ms.into();
+        }
+        step
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+struct WorkspaceBrowserScreenshotParams {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    app_id: Option<String>,
+    #[serde(default)]
+    user_data_dir: Option<PathBuf>,
+    #[serde(default)]
+    target_id: Option<String>,
+    #[serde(default)]
+    title_contains: Option<String>,
+    #[serde(default)]
+    url_contains: Option<String>,
+    /// The whole page, not only the viewport.
+    #[serde(default)]
+    full_page: bool,
+    /// Scale the image down to this width in pixels.
+    #[serde(default)]
+    max_width: Option<u32>,
     #[serde(default)]
     timeout_ms: Option<u64>,
 }
