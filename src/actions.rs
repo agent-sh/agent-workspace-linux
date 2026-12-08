@@ -61,6 +61,9 @@ pub struct Ctx {
     pub last_window: Option<WorkspaceWindow>,
     pub shots: Vec<WorkspaceScreenshot>,
     status: Option<WorkspaceStatus>,
+    /// Windows that steps of this batch named by session ids, so a step
+    /// after the window closed (wait_window_gone) is still logged with it.
+    named_windows: Vec<WorkspaceWindow>,
 }
 
 impl Ctx {
@@ -1043,11 +1046,8 @@ pub fn ui_tree(
 /// generated app id) is logged with the window's class too, so a recipe
 /// saved from the log still targets that window, and its coordinates stay
 /// window-relative, in a new workspace.
-fn add_lasting_target(step: &mut Value, ctx: &Ctx) {
-    if !crate::recipes::session_only_target(step) {
-        return;
-    }
-    let Some(window) = &ctx.last_window else {
+fn add_lasting_target(step: &mut Value, window: Option<&WorkspaceWindow>) {
+    let Some(window) = window else {
         return;
     };
     let (key, value) = match window
@@ -1068,16 +1068,64 @@ fn add_lasting_target(step: &mut Value, ctx: &Ctx) {
     }
 }
 
+/// The window a step names only by session ids, found by those ids in this
+/// workspace, hidden windows included. Not the previous step's window.
+fn session_named_window(env: &Env<'_>, step: &Value, ctx: &mut Ctx) -> Option<WorkspaceWindow> {
+    if !crate::recipes::session_only_target(step) {
+        return None;
+    }
+    let target = Target::of(step);
+    let matches = |window: &WorkspaceWindow| {
+        target.window_id.as_ref().is_none_or(|id| &window.id == id)
+            && target.pid.is_none_or(|pid| window.pid == Some(pid))
+            && target
+                .app_id
+                .as_ref()
+                .is_none_or(|app| window.app_id.as_ref() == Some(app))
+    };
+    let live = checked(workspace::list_windows(
+        env.id,
+        true,
+        None,
+        None,
+        target.pid,
+        target.app_id.clone(),
+    ))
+    .ok()
+    .and_then(|response| {
+        response
+            .windows
+            .unwrap_or_default()
+            .into_iter()
+            .find(|window| target.window_id.as_ref().is_none_or(|id| &window.id == id))
+    });
+    if let Some(window) = live {
+        ctx.named_windows.retain(|seen| seen.id != window.id);
+        ctx.named_windows.push(window.clone());
+        return Some(window);
+    }
+    ctx.named_windows
+        .iter()
+        .rev()
+        .find(|window| matches(window))
+        .cloned()
+}
+
 /// Run a step and log it to the workspace event log as a "step" event, so a
 /// run that worked can be saved as a recipe. Screenshots are not logged.
 pub fn run_logged(env: &Env<'_>, index: usize, step: &Value, ctx: &mut Ctx) -> Result<Value> {
     let started = Instant::now();
+    // Resolve a session-only target before the step runs: close_window and
+    // wait_window_gone remove the very window they name.
+    let named_before = session_named_window(env, step, ctx);
     let result = run(env, step, ctx);
     let action = text(step, "action").unwrap_or("").to_ascii_lowercase();
     if action != "screenshot" && step.is_object() && text(step, "action").is_some() {
         let mut logged = step.clone();
         if result.is_ok() {
-            add_lasting_target(&mut logged, ctx);
+            // A window that appears during the step (wait_window) is found after it.
+            let named = named_before.or_else(|| session_named_window(env, step, ctx));
+            add_lasting_target(&mut logged, named.as_ref());
         }
         let mut detail = json!({
             "ok": result.is_ok(),
