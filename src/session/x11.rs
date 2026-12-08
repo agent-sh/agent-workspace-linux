@@ -13,6 +13,8 @@ pub(crate) struct X11Session {
     x_server: Option<Child>,
     window_manager: Option<Child>,
     bus: Option<Child>,
+    accessibility_bus: Option<Child>,
+    accessibility_service: Option<zbus::blocking::Connection>,
     user_services: Vec<super::host_services::Relay>,
 }
 
@@ -22,6 +24,8 @@ impl X11Session {
             x_server: None,
             window_manager: None,
             bus: None,
+            accessibility_bus: None,
+            accessibility_service: None,
             user_services: Vec::new(),
         };
         // The display is picked before the daemon starts, so a concurrent start
@@ -54,6 +58,23 @@ impl X11Session {
             },
         )?);
         session.user_services = super::private::user_services(&options.runtime_dir);
+        // Apps announce their accessibility trees on a private AT-SPI bus, so
+        // the workspace_ui_* tools read and drive this workspace's apps only.
+        // A workspace without at-spi2-core still starts, without them.
+        let configure = |command: &mut Command| {
+            crate::launch::scrub_host_session_environment(command);
+            configure_process_environment(command, &options.display, &options.xauthority_path);
+        };
+        match super::private::start_accessibility(&options.runtime_dir, &configure) {
+            Ok(Some((bus, service))) => {
+                session.accessibility_bus = Some(bus);
+                session.accessibility_service = Some(service);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("agent workspace: accessibility bus not started: {error:#}");
+            }
+        }
         session.window_manager = if options.session.backend == crate::session::SessionBackend::I3 {
             Some(super::i3::spawn(options)?)
         } else {
@@ -72,7 +93,13 @@ impl X11Session {
 
     pub(crate) fn shutdown(&mut self) {
         self.user_services.clear();
-        for slot in [&mut self.window_manager, &mut self.x_server, &mut self.bus] {
+        self.accessibility_service = None;
+        for slot in [
+            &mut self.window_manager,
+            &mut self.x_server,
+            &mut self.accessibility_bus,
+            &mut self.bus,
+        ] {
             if let Some(mut child) = slot.take() {
                 // Let i3/Xvfb unlink private sockets on normal shutdown. The child
                 // remains unreaped until try_wait, so its PID cannot be reused here.
@@ -123,6 +150,12 @@ pub(crate) fn configure_process_environment(
                 "DBUS_SESSION_BUS_ADDRESS",
                 super::private::bus_address(runtime_dir),
             );
+        }
+        if let Ok(address) = std::fs::read_to_string(runtime_dir.join("atspi-address")) {
+            command
+                .env("AT_SPI_BUS_ADDRESS", address.trim())
+                .env("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "1")
+                .env("NO_AT_BRIDGE", "0");
         }
     } else {
         command.env_remove("XDG_RUNTIME_DIR");
@@ -305,6 +338,8 @@ mod tests {
             x_server: Some(x_server),
             window_manager: None,
             bus: None,
+            accessibility_bus: None,
+            accessibility_service: None,
             user_services: Vec::new(),
         };
 
@@ -329,6 +364,8 @@ mod tests {
             x_server: Some(x_server),
             window_manager: Some(window_manager),
             bus: None,
+            accessibility_bus: None,
+            accessibility_service: None,
             user_services: Vec::new(),
         };
 
