@@ -273,7 +273,7 @@ agent-workspace-linux workspace browser-snapshot --max-text-chars 2000
 
 `browser-navigate` and `browser-click` re-read the page after acting, so `target.url` and `target.title` describe the page you landed on. If that refresh fails, the response carries a warning rather than stale metadata.
 
-Over MCP, `workspace_browser_snapshot` also lists the page's fields and buttons, each with a CSS selector that matches it and only it. `workspace_browser_type` types into one of them, or into the focused field, with `clear` and `submit` (Enter, then the form's own submit). `workspace_browser_screenshot` captures the page through DevTools as an MCP image and a PNG path; `full_page=true` captures the whole page and `max_width` scales it down. Browser tools without `target_id`, `title_contains` or `url_contains` act on the page the workspace used or opened last.
+Over MCP, `workspace_browser_snapshot` also lists the page's fields and buttons, each with a CSS selector that matches it and only it. `workspace_browser_type` types into one of them, or into the focused field, with `clear` and `submit` (Enter, pressed once; `form_submit_fallback=true` submits the form itself only when Enter provably did nothing). `workspace_browser_screenshot` captures the page through DevTools as an MCP image and a PNG path; `full_page=true` captures the whole page and `max_width` scales it down. Browser tools without `target_id`, `title_contains` or `url_contains` act on the page the workspace used or opened last.
 
 <details>
 <summary><b>Attaching your own CDP client</b></summary>

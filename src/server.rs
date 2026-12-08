@@ -1827,7 +1827,7 @@ impl AgentWorkspaceLinux {
 
     #[tool(
         name = "workspace_browser_type",
-        description = "Type text into a field of a workspace-owned Chrome/Chromium page through Chrome DevTools: Input.insertText into the element found by CSS selector (workspace_browser_snapshot lists fields with unique selectors), by viewport_x/viewport_y, or the focused element, with a DOM value fallback for pages that ignore inserted text. clear=true empties the field first; submit=true presses Enter and submits the field's form, then waits for the new page. Without target_id, title_contains or url_contains it types into the page the workspace used or opened last. The event log keeps only the length of the text unless recordable=true. Mutates only the workspace browser; ask before submitting forms that act in the real world (orders, messages, account changes).",
+        description = "Type text into a field of a workspace-owned Chrome/Chromium page through Chrome DevTools: Input.insertText into the element found by CSS selector (workspace_browser_snapshot lists fields with unique selectors), by viewport_x/viewport_y, or the focused element, with a DOM value fallback for pages that ignore inserted text. clear=true empties the field first; submit=true presses Enter once and reports what it did (submit_outcome: form_submitted, navigated, page_handled_enter or no_effect), waiting for a new page only when one starts loading. It never submits a second time: the field's form is submitted directly only with form_submit_fallback=true, and only when Enter fired no submit event, started no navigation and was not taken by the page. Without target_id, title_contains or url_contains it types into the page the workspace used or opened last. The event log keeps only the length of the text unless recordable=true. Mutates only the workspace browser; ask before submitting forms that act in the real world (orders, messages, account changes).",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -1857,7 +1857,7 @@ impl AgentWorkspaceLinux {
 
     #[tool(
         name = "workspace_browser_screenshot",
-        description = "Capture a workspace-owned Chrome/Chromium page through Chrome DevTools (Page.captureScreenshot), returned as an MCP image and a PNG path. Captures the page viewport; full_page=true captures the whole page clipped to its content size (up to 16384 CSS pixels tall). max_width scales the image down. The page needs no visible window. Without target_id, title_contains or url_contains it captures the page the workspace used or opened last. scale is image pixels per page CSS pixel: divide image coordinates by it for workspace_browser_click viewport_x/viewport_y.",
+        description = "Capture a workspace-owned Chrome/Chromium page through Chrome DevTools (Page.captureScreenshot), returned as an MCP image and a PNG path. Captures the page viewport; full_page=true captures the whole page clipped to its content size (up to 16384 CSS pixels tall). max_width scales the image down. The page needs no visible window. Without target_id, title_contains or url_contains it captures the page the workspace used or opened last. scale is image pixels per page CSS pixel: image coordinates divided by it are viewport coordinates for workspace_browser_click viewport_x/viewport_y, or page coordinates for a full_page image.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -9019,7 +9019,7 @@ fn mcp_action_catalog() -> McpActionCatalog {
             .with_parameter_note(
                 "submit",
                 "true",
-                "Presses Enter and submits the field's form, which can act on a real site.",
+                "Presses Enter once, which can submit the field's form and act on a real site; form_submit_fallback=true also submits the form when Enter provably did nothing.",
                 "Blocked unless live control is active.",
                 "Ask before submitting orders, messages, payments or account changes.",
             )
@@ -10197,12 +10197,16 @@ struct WorkspaceBrowserTypeParams {
     /// The text to type. Without selector or viewport point it goes to the focused field.
     #[serde(default)]
     text: String,
-    /// Empty the field first.
+    /// Replace the field's text: select it, then type over it.
     #[serde(default)]
     clear: bool,
-    /// Press Enter and submit the field's form, then wait for the new page.
+    /// Press Enter once, then wait for the new page if one starts loading.
     #[serde(default)]
     submit: bool,
+    /// With submit: when Enter fired no submit event, started no navigation
+    /// and the page did not take the key, submit the field's form directly.
+    #[serde(default)]
+    form_submit_fallback: bool,
     #[serde(default)]
     wait_ms: Option<u64>,
     /// Return a page snapshot (default: only after submit).
@@ -10250,6 +10254,9 @@ impl WorkspaceBrowserTypeParams {
         }
         if self.submit {
             step["submit"] = true.into();
+        }
+        if self.form_submit_fallback {
+            step["form_submit_fallback"] = true.into();
         }
         if let Some(snapshot) = self.snapshot {
             step["snapshot"] = snapshot.into();
