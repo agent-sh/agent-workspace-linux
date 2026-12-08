@@ -97,7 +97,10 @@ agent-workspace-linux/
 │   ├── session.rs      # Session model and backend dispatch
 │   ├── session/
 │   │   └── x11.rs      # X11/Xvfb/Openbox session adapter
-│   └── approval.rs     # Human approval gate
+│   ├── approval.rs     # Human approval gate
+│   ├── actions.rs      # Batch/recipe step executor
+│   ├── recipes.rs      # workspace_batch and the recipe book
+│   └── atspi.rs        # AT-SPI client for workspace_ui_* tools
 ├── scripts/            # Shell and Python smoke/QA scripts
 ├── skills/             # MCP skill definitions
 └── docs/               # Additional documentation

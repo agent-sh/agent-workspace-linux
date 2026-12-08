@@ -1,9 +1,12 @@
+use crate::actions;
 use crate::agent::{AgentModeSummary, AgentTargetHandles};
+use crate::atspi;
 use crate::browser;
 use crate::control::{self, McpControlMode};
 use crate::guardrails;
 use crate::permissions::McpPermissionState;
 use crate::profile::{self, WorkspaceProfile};
+use crate::recipes;
 use crate::session::SessionSpec;
 use crate::viewer;
 use crate::workspace::{
@@ -13,7 +16,7 @@ use crate::workspace::{
 use anyhow::{bail, Result};
 use rmcp::{
     handler::server::wrapper::{Json, Parameters},
-    model::CacheScope,
+    model::{CacheScope, CallToolResult},
     schemars::JsonSchema,
     tool, tool_handler, tool_router, ServerHandler, ServiceExt,
 };
@@ -2853,7 +2856,7 @@ impl AgentWorkspaceLinux {
 
     #[tool(
         name = "workspace_events",
-        description = "Read the workspace-local IPC event log, falling back to saved event history when the workspace daemon has stopped. Use since_sequence to poll events after a previously seen sequence number. Sensitive typed text, clipboard/paste text, browser DOM text, and browser result-card text are recorded only as metadata.",
+        description = "Read the workspace-local IPC event log, falling back to saved event history when the workspace daemon has stopped. Use since_sequence to poll events after a previously seen sequence number. Sensitive typed text, clipboard/paste text, browser DOM text, and browser result-card text are recorded only as metadata. Batch and recipe steps are logged as step events; their typed, pasted and set text is kept only when the batch was recordable=true.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -3049,6 +3052,347 @@ impl AgentWorkspaceLinux {
             params.dry_run,
         )))
     }
+
+    #[tool(
+        name = "workspace_batch",
+        description = "Run several steps in one call inside an agent workspace and get one screenshot at the end, returned as an image as well as a PNG path. The fast way to work: look once, plan 3-15 steps you are sure of, run them here, look at the result. Each step is an object with \"action\" and its fields: click, double_click, right_click, move (x, y), drag (x, y, to_x, to_y), scroll (x, y, direction+amount or clicks, negative is down), key (key, modifiers \"ctrl+shift\", repeat), keys (a run of single keys), type (text), paste (text), set_text (text, into the focused field), wait (ms), wait_window and wait_window_gone (title_contains, class_contains, app, timeout_ms), focus_window, move_window (x, y), resize_window (width, height), maximize_window, close_window, launch (command, args, name, wait_window), ui_find, ui_invoke, ui_set_value (value), ui_read, ui_focus, ui_wait (name, name_contains, role, automation_id, index), screenshot. Steps that target a window take \"window\": {\"title_contains\": ...} or window_id, title_contains, class_contains, app (launch name or app id) or pid on the step; keyboard and ui steps without one use the previous step's window, pointer steps use workspace coordinates. Stops at the first failing step unless stop_on_error=false, and stops before the next step when live control leaves active. Every step is logged as a step event, so a batch that worked can be saved with recipe_save from_events_since; typed, pasted and set text is logged only when recordable=true.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    fn workspace_batch(
+        &self,
+        Parameters(params): Parameters<WorkspaceBatchParams>,
+    ) -> CallToolResult {
+        let id = params
+            .id
+            .unwrap_or_else(|| DEFAULT_WORKSPACE_ID.to_string());
+        if let Err(error) = self.enforce_agent_mutation("workspace_batch") {
+            return batch_failure(error);
+        }
+        let env = actions::Env {
+            id: &id,
+            permissions: &self.permissions,
+            recordable: params.recordable,
+        };
+        match recipes::batch(
+            &env,
+            &params.steps,
+            params.stop_on_error.unwrap_or(true),
+            params.screenshot.unwrap_or(true),
+            || self.enforce_agent_mutation("workspace_batch"),
+        ) {
+            Ok(out) => batch_result(out, params.max_width),
+            Err(error) => batch_failure(error),
+        }
+    }
+
+    #[tool(
+        name = "workspace_ui_tree",
+        description = "Read the accessibility (AT-SPI) tree of an app window inside an agent workspace: role, name, automation_id, states and workspace position of its elements. Read through the workspace's own accessibility bus, never the user's desktop. Defaults to interactive elements (buttons, fields, menu items, toggles); set interactive_only=false for every element. Targets the window by window_id, title_contains, class_contains, app_id or pid, else the active window. Then use workspace_ui_invoke or workspace_ui_set_value. GTK and Qt apps launched into the workspace expose a tree; xterm and plain X11 apps do not.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn workspace_ui_tree(
+        &self,
+        Parameters(params): Parameters<WorkspaceUiTreeParams>,
+    ) -> Json<WorkspaceStepResult> {
+        let id = params
+            .id
+            .clone()
+            .unwrap_or_else(|| DEFAULT_WORKSPACE_ID.to_string());
+        let mut step = params.target.to_step("ui_tree");
+        if let Some(depth) = params.max_depth {
+            step["max_depth"] = depth.into();
+        }
+        Json(step_result(ui_tree(
+            &id,
+            &self.permissions,
+            &step,
+            params.max_depth.unwrap_or(atspi::DEFAULT_TREE_DEPTH),
+            params.max_nodes.unwrap_or(atspi::DEFAULT_TREE_NODES),
+            params.interactive_only.unwrap_or(true),
+        )))
+    }
+
+    #[tool(
+        name = "workspace_ui_find",
+        description = "Find accessibility (AT-SPI) elements in an app window inside an agent workspace by name (exact, any case), name_contains, role (\"button\", \"text\", \"check box\", \"menu item\" ...) or automation_id. Returns up to 25 matches with role, name, states and workspace position (center is clickable with workspace_click).",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn workspace_ui_find(
+        &self,
+        Parameters(params): Parameters<WorkspaceUiParams>,
+    ) -> Json<WorkspaceStepResult> {
+        let id = params
+            .id
+            .clone()
+            .unwrap_or_else(|| DEFAULT_WORKSPACE_ID.to_string());
+        Json(step_result(run_step(
+            &id,
+            &self.permissions,
+            &params.to_step("ui_find"),
+            false,
+        )))
+    }
+
+    #[tool(
+        name = "workspace_ui_invoke",
+        description = "Do the default accessibility action (click, press, activate or toggle) of an element found by selector inside an agent workspace window, without moving the pointer. Use for buttons, menu items, check boxes and links that workspace_ui_find or workspace_ui_tree shows. Logged as a step event for recipe_save.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    fn workspace_ui_invoke(
+        &self,
+        Parameters(params): Parameters<WorkspaceUiParams>,
+    ) -> Json<WorkspaceStepResult> {
+        let id = params
+            .id
+            .clone()
+            .unwrap_or_else(|| DEFAULT_WORKSPACE_ID.to_string());
+        Json(step_result(
+            self.enforce_agent_mutation("workspace_ui_invoke")
+                .and_then(|_| run_step(&id, &self.permissions, &params.to_step("ui_invoke"), true)),
+        ))
+    }
+
+    #[tool(
+        name = "workspace_ui_set_value",
+        description = "Set the text of an editable element (AT-SPI EditableText) or the number of a value element (slider, spin button) found by selector inside an agent workspace window, then read it back. Exact text in any language. When the toolkit does not let accessibility replace the text, focuses the field, selects all and types the value, then checks it. Logged as a step event for recipe_save with the value omitted.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn workspace_ui_set_value(
+        &self,
+        Parameters(params): Parameters<WorkspaceUiSetValueParams>,
+    ) -> Json<WorkspaceStepResult> {
+        let id = params
+            .element
+            .id
+            .clone()
+            .unwrap_or_else(|| DEFAULT_WORKSPACE_ID.to_string());
+        let mut step = params.element.to_step("ui_set_value");
+        step["value"] = params.value.into();
+        Json(step_result(
+            self.enforce_agent_mutation("workspace_ui_set_value")
+                .and_then(|_| run_step(&id, &self.permissions, &step, true)),
+        ))
+    }
+
+    #[tool(
+        name = "workspace_ui_read",
+        description = "Read one accessibility (AT-SPI) element found by selector inside an agent workspace window: role, name, states, text, value and range, available actions and workspace position.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn workspace_ui_read(
+        &self,
+        Parameters(params): Parameters<WorkspaceUiParams>,
+    ) -> Json<WorkspaceStepResult> {
+        let id = params
+            .id
+            .clone()
+            .unwrap_or_else(|| DEFAULT_WORKSPACE_ID.to_string());
+        Json(step_result(run_step(
+            &id,
+            &self.permissions,
+            &params.to_step("ui_read"),
+            false,
+        )))
+    }
+
+    #[tool(
+        name = "recipe_list",
+        description = "List the recipe book: saved jobs that worked before, with when to use each, their params and how often they ran or failed (broken=true after two failures in a row). Read it at the start of a task; a matching recipe turns the job into one recipe_run call. The book is ~/.local/share/agent-workspace-linux/recipes unless AGENT_WORKSPACE_RECIPES or dir names another folder, in the same JSON format as agent-workspace-windows and agent-workspace-macos.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn recipe_list(&self, Parameters(params): Parameters<RecipeDirParams>) -> Json<RecipeResult> {
+        let dir = recipes::book_dir(params.dir.as_deref());
+        let listed = recipes::list(&dir);
+        Json(RecipeResult {
+            ok: true,
+            message: format!("{} recipes", listed.len()),
+            dir,
+            result: Some(serde_json::Value::Array(listed)),
+            recovery_hints: Vec::new(),
+        })
+    }
+
+    #[tool(
+        name = "recipe_get",
+        description = "Return one recipe in full: steps, params, before, check, notes and run counters.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn recipe_get(&self, Parameters(params): Parameters<RecipeNameParams>) -> Json<RecipeResult> {
+        let dir = recipes::book_dir(params.dir.as_deref());
+        Json(recipe_result(
+            dir.clone(),
+            recipes::get(&dir, &params.name)
+                .and_then(|recipe| Ok(serde_json::to_value(recipe)?))
+                .map(|recipe| ("recipe found".to_string(), recipe)),
+        ))
+    }
+
+    #[tool(
+        name = "recipe_save",
+        description = "Save or repair a recipe: a job that worked, so next time it is one call. Give steps, or from_events_since (with the workspace id) to take every step that succeeded after that event sequence, such as events_since from a workspace_batch result. Put {{name}} in steps where a value changes and list it in params (null means recipe_run must give it). Session-specific window_id, pid and generated app ids are stripped so the book works in a new workspace; target windows by title, class or launch name. Text a non-recordable batch typed was not logged and comes back as required params text_1, text_2, ... Fails when the recipe exists unless replace=true, which keeps its run counters.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    fn recipe_save(&self, Parameters(params): Parameters<RecipeSaveParams>) -> Json<RecipeResult> {
+        let dir = recipes::book_dir(params.dir.as_deref());
+        let result = self.enforce_agent_mutation("recipe_save").and_then(|_| {
+            let id = params.id.clone().or_else(|| {
+                params
+                    .from_events_since
+                    .map(|_| DEFAULT_WORKSPACE_ID.to_string())
+            });
+            let recipe = recipes::Recipe {
+                name: params.name,
+                use_when: params.use_when.unwrap_or_default(),
+                before: params.before.unwrap_or_default(),
+                check: params.check.unwrap_or_default(),
+                params: params.params.unwrap_or_default(),
+                steps: params.steps.unwrap_or_default(),
+                window_size: params.window_size,
+                notes: params.notes.unwrap_or_default(),
+                runs: 0,
+                fails: 0,
+                fails_in_a_row: 0,
+                last_ok: None,
+                created: 0,
+                updated: 0,
+            };
+            let saved = recipes::save(
+                id.as_deref(),
+                &dir,
+                recipe,
+                params.from_events_since,
+                params.replace,
+            )?;
+            Ok((
+                if saved.replaced {
+                    "recipe replaced".to_string()
+                } else {
+                    "recipe saved".to_string()
+                },
+                serde_json::json!({
+                    "path": saved.path,
+                    "replaced": saved.replaced,
+                    "steps": saved.recipe.steps.len(),
+                    "params": saved.recipe.params,
+                    "stripped_session_ids": saved.stripped_session_ids,
+                    "text_params": saved.text_params,
+                }),
+            ))
+        });
+        Json(recipe_result(dir, result))
+    }
+
+    #[tool(
+        name = "recipe_run",
+        description = "Run a saved recipe inside an agent workspace with its params as one batch, then one screenshot returned as an image and a PNG path. Each {{name}} in the steps is replaced in one pass by the given params or the recipe's defaults; a param without a value fails before any step runs. Counts runs, fails and fails_in_a_row in the book. Check the result against the recipe's check. On failure, the result says which step failed and how to repair the recipe with recipe_save replace=true.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    fn recipe_run(&self, Parameters(params): Parameters<RecipeRunParams>) -> CallToolResult {
+        let id = params
+            .id
+            .unwrap_or_else(|| DEFAULT_WORKSPACE_ID.to_string());
+        if let Err(error) = self.enforce_agent_mutation("recipe_run") {
+            return batch_failure(error);
+        }
+        let dir = recipes::book_dir(params.dir.as_deref());
+        let env = actions::Env {
+            id: &id,
+            permissions: &self.permissions,
+            recordable: params.recordable,
+        };
+        match recipes::run(
+            &env,
+            &dir,
+            &params.name,
+            params.params.unwrap_or_default(),
+            || self.enforce_agent_mutation("recipe_run"),
+        ) {
+            Ok(out) => batch_result(out.batch, params.max_width),
+            Err(error) => batch_failure(error),
+        }
+    }
+
+    #[tool(
+        name = "recipe_delete",
+        description = "Delete a recipe that is wrong for good. Requires confirm=true; returns deleted=false when no such recipe exists.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    fn recipe_delete(
+        &self,
+        Parameters(params): Parameters<RecipeDeleteParams>,
+    ) -> Json<RecipeResult> {
+        let dir = recipes::book_dir(params.dir.as_deref());
+        let result = self.enforce_agent_mutation("recipe_delete").and_then(|_| {
+            if !params.confirm {
+                bail!("set confirm=true to delete recipe {:?}", params.name);
+            }
+            let deleted = recipes::delete(&dir, &params.name)?;
+            Ok((
+                if deleted {
+                    "recipe deleted".to_string()
+                } else {
+                    "no such recipe".to_string()
+                },
+                serde_json::json!({"deleted": deleted}),
+            ))
+        });
+        Json(recipe_result(dir, result))
+    }
 }
 
 fn normalize_boolean_subschema(value: &mut serde_json::Value) {
@@ -3196,7 +3540,7 @@ Workspaces are not sandboxes: launched apps run as the user with the user's file
 Use mcp_control_update only when the user or controlling UI asks to switch active/read_only/paused; when reactivating from read_only or paused to active, pass confirmed_user_request=true only after explicit user or controlling UI approval. read_only and paused block mutating agent actions while preserving inspection and safety stop. \
 workspace_start and workspace_open_profile are host-visible/open-world by default because non-headless sessions with workspace_doctor.ready_for_host_viewer=true auto-open the GPUI monitor; pass open_viewer=false only when the user or embedding host explicitly wants no monitor. \
 Use workspace_open_browser to launch workspace-owned Chrome/Chromium with --user-data-dir and loopback DevTools flags before browser navigation, snapshots, search extraction, or browser clicks. Use workspace_browser_click for CSS selector, visible text, or page viewport-coordinate clicks. Use workspace_run_in_terminal for TUI apps, then workspace_terminal_read for exact pane text and workspace_terminal_input for batched focus-independent keys/text. \
-workspace_open_viewer is host-visible and open-world; it can launch the GPUI monitor unless this MCP process was started with --headless or workspace_doctor reports ready_for_host_viewer=false, in which case it must run without host-visible UI. Use workspace_list_viewers and workspace_close_viewer for repo-owned GPUI viewer lifecycle control when compositor/window automation cannot see or close the viewer; workspace_close_viewer only signals registered viewer pids whose command line still matches the registry entry, and dry_run=true previews the close. Use workspace_guardrails to inspect acknowledgement, dry-run, explicit override, timeout-termination, and workspace-scope rules for UI approval flows. Use workspace_doctor to check runtime readiness and viewer host-display readiness. Use profile_list/profile_get/profile_check/profile_validate/profile_template/profile_put/profile_import/profile_export/profile_delete to manage saved environment profiles. Use profile_validate to preflight a local JSON profile file without saving it. Use profile_export to return a saved profile and optionally write it to output_path; set replace=true only when intentionally overwriting an existing file. Use profile_put with dry_run=true to preview whether a profile would be created, replaced, or rejected without writing. Use profile_import when the UI has a local JSON file path instead of an already parsed profile object. Use profile_delete with dry_run=true to return the saved profile without deleting it. profile_template can generate starter JSON such as project-dev, chrome, and browser-session before saving with profile_put. browser-session requires user_data_dir and is intended only for explicitly user-approved browser data directories. profile_check preflights acknowledgement requirements and warnings before workspace_start. Preview scope matters: workspace_start dry_run=true and workspace_open_profile dry_run=true are pre-daemon approval previews that do not create runtime state; workspace_launch_app, workspace_run_app, workspace_run_profile_setup, and workspace_launch_profile_apps dry_run=true are daemon-attached previews and require an already running workspace. Dry-run preview responses include an approval bundle when acknowledgement UI data is available. workspace_start requires acknowledge_hidden_workspace=true before creating a new hidden agent-controlled environment. Pass purpose when a human-readable reason should be shown in workspace_status and the start event. workspace_status reports live daemon state, including the profile that started the workspace. Use workspace_manifest to inspect saved manifest state from disk for live or stopped workspaces without contacting the workspace daemon. Use workspace_artifacts to inventory saved runtime files such as manifest, event log, daemon logs, app logs, and screenshots when present; set existing_only=true when only present paths are needed. Use workspace_ipc_info to verify daemon IPC protocol metadata, transport, framing, encoding, and socket path. Use workspace_env to get DISPLAY, XAUTHORITY, runtime directory, and control socket values for external tools that need to attach to the hidden workspace. Use workspace_list to discover known/running workspaces and workspace_cleanup_stale with dry_run=true to preview unreachable runtime directories and verified orphan process cleanup before deletion. Use workspace_list_apps to inspect launched apps, including named apps and running/stopped state; it can read the saved app snapshot after a workspace has stopped. Use workspace_browser_targets after launching Chrome/Chromium with --remote-debugging-port=0 to discover workspace-owned page targets, workspace_browser_snapshot to read page title/text/links, and workspace_browser_navigate to change the workspace browser page without using the host Chrome bridge or external browser automation. App action and log-read responses include the directly affected app in the top-level apps field when available. Use workspace_open_profile to start a profile-backed workspace, optionally wait for setup, and open startup apps after setup succeeds in one call. Use workspace_start before launching apps manually. workspace_launch_profile_apps opens startup apps declared by the selected profile. workspace_run_app is the preferred one-shot helper for QA commands that should return stdout/stderr; set kill_on_timeout=true to terminate timed-out commands. workspace_wait_app also accepts kill_on_timeout=true to terminate an already launched app when its wait timeout elapses. workspace_launch_app and workspace_run_app accept optional names, workspace_list_apps can filter by app name or running pid or app_id, and named apps can be referenced anywhere an app target is accepted, including logs, waits, kill dry-runs, kills, and window app_id filters. workspace_launch_app, workspace_run_profile_setup, workspace_focus_window, workspace_focus_matching_window, workspace_close_window, workspace_close_matching_window, workspace_move_window, workspace_resize_window, workspace_raise_window, workspace_minimize_window, workspace_show_window, workspace_click, workspace_click_window, workspace_move_pointer, workspace_move_pointer_window, workspace_drag, workspace_drag_window, workspace_scroll, workspace_scroll_window, workspace_key, workspace_key_window, workspace_type_text, workspace_type_window, workspace_set_clipboard, workspace_get_clipboard, workspace_paste_text, and workspace_paste_window run only inside the agent workspace; they do not target the user's host desktop. Use workspace_wait_window, workspace_active_window, workspace_pointer, workspace_observe, workspace_focus_matching_window, workspace_move_window, workspace_resize_window, workspace_raise_window, workspace_minimize_window, workspace_show_window, workspace_click_window, workspace_move_pointer_window, workspace_drag_window, workspace_scroll_window, workspace_key_window, workspace_type_window, or workspace_paste_window after launching GUI apps. Prefer window-targeted tools when acting on a specific app window rather than the workspace root or current focus. Window match filters accept title_contains, class_contains, pid, or app_id; class_contains matches wm_class and wm_instance. Use workspace_move_window, workspace_resize_window, workspace_raise_window, workspace_minimize_window, and workspace_show_window to arrange app windows before screenshots or repeated QA interactions. workspace_show_window match filters include hidden windows, so it can restore minimized apps by title/class/pid/app without first listing its raw X11 id. Use workspace_list_windows with title_contains, class_contains, pid, or app_id filters to inspect specific current app windows. Use workspace_list_windows or workspace_observe with include_hidden=true when a minimized or hidden app needs to be found again; returned windows include wm_class, wm_instance, and app_id when X11/process metadata is available. Use workspace_paste_text or workspace_paste_window when inserting long text is more reliable than synthetic typing. Use workspace_run_profile_setup with wait=true when setup command completion matters; set kill_on_timeout=true to clean up timed-out setup commands. Use workspace_status or workspace_observe when a full live app snapshot is useful. Use workspace_observe, workspace_screenshot, workspace_screenshot_window, workspace_list_apps, workspace_browser_targets, workspace_browser_snapshot, workspace_list_windows, workspace_active_window, workspace_pointer, workspace_wait_app, workspace_read_app_log, workspace_get_clipboard, and workspace_events to inspect the workspace before acting. For incremental event polling, pass workspace_events since_sequence with the last seen event sequence. workspace_screenshot_window captures a specific app window by id/title/class/pid/app filters. workspace_read_app_log can read saved stdout/stderr after a workspace has stopped when its manifest remains on disk. workspace_events records IPC activity without storing raw typed text, raw clipboard-set text, or raw pasted text, and can read saved event history after a workspace has stopped. workspace_close_window, workspace_close_matching_window, workspace_kill_app, workspace_minimize_window, and workspace_show_window affect only workspace-local windows/apps. workspace_close_window and workspace_close_matching_window with dry_run=true resolve the targeted window without closing it. workspace_kill_app with dry_run=true resolves the matched app without terminating it. workspace_stop with dry_run=true previews currently running apps without stopping; without dry_run it terminates the workspace and apps launched inside it, then waits for the daemon IPC socket to close."
+workspace_open_viewer is host-visible and open-world; it can launch the GPUI monitor unless this MCP process was started with --headless or workspace_doctor reports ready_for_host_viewer=false, in which case it must run without host-visible UI. Use workspace_list_viewers and workspace_close_viewer for repo-owned GPUI viewer lifecycle control when compositor/window automation cannot see or close the viewer; workspace_close_viewer only signals registered viewer pids whose command line still matches the registry entry, and dry_run=true previews the close. Use workspace_guardrails to inspect acknowledgement, dry-run, explicit override, timeout-termination, and workspace-scope rules for UI approval flows. Use workspace_doctor to check runtime readiness and viewer host-display readiness. Use profile_list/profile_get/profile_check/profile_validate/profile_template/profile_put/profile_import/profile_export/profile_delete to manage saved environment profiles. Use profile_validate to preflight a local JSON profile file without saving it. Use profile_export to return a saved profile and optionally write it to output_path; set replace=true only when intentionally overwriting an existing file. Use profile_put with dry_run=true to preview whether a profile would be created, replaced, or rejected without writing. Use profile_import when the UI has a local JSON file path instead of an already parsed profile object. Use profile_delete with dry_run=true to return the saved profile without deleting it. profile_template can generate starter JSON such as project-dev, chrome, and browser-session before saving with profile_put. browser-session requires user_data_dir and is intended only for explicitly user-approved browser data directories. profile_check preflights acknowledgement requirements and warnings before workspace_start. Preview scope matters: workspace_start dry_run=true and workspace_open_profile dry_run=true are pre-daemon approval previews that do not create runtime state; workspace_launch_app, workspace_run_app, workspace_run_profile_setup, and workspace_launch_profile_apps dry_run=true are daemon-attached previews and require an already running workspace. Dry-run preview responses include an approval bundle when acknowledgement UI data is available. workspace_start requires acknowledge_hidden_workspace=true before creating a new hidden agent-controlled environment. Pass purpose when a human-readable reason should be shown in workspace_status and the start event. workspace_status reports live daemon state, including the profile that started the workspace. Use workspace_manifest to inspect saved manifest state from disk for live or stopped workspaces without contacting the workspace daemon. Use workspace_artifacts to inventory saved runtime files such as manifest, event log, daemon logs, app logs, and screenshots when present; set existing_only=true when only present paths are needed. Use workspace_ipc_info to verify daemon IPC protocol metadata, transport, framing, encoding, and socket path. Use workspace_env to get DISPLAY, XAUTHORITY, runtime directory, and control socket values for external tools that need to attach to the hidden workspace. Use workspace_list to discover known/running workspaces and workspace_cleanup_stale with dry_run=true to preview unreachable runtime directories and verified orphan process cleanup before deletion. Use workspace_list_apps to inspect launched apps, including named apps and running/stopped state; it can read the saved app snapshot after a workspace has stopped. Use workspace_browser_targets after launching Chrome/Chromium with --remote-debugging-port=0 to discover workspace-owned page targets, workspace_browser_snapshot to read page title/text/links, and workspace_browser_navigate to change the workspace browser page without using the host Chrome bridge or external browser automation. App action and log-read responses include the directly affected app in the top-level apps field when available. Use workspace_open_profile to start a profile-backed workspace, optionally wait for setup, and open startup apps after setup succeeds in one call. Use workspace_start before launching apps manually. workspace_launch_profile_apps opens startup apps declared by the selected profile. workspace_run_app is the preferred one-shot helper for QA commands that should return stdout/stderr; set kill_on_timeout=true to terminate timed-out commands. workspace_wait_app also accepts kill_on_timeout=true to terminate an already launched app when its wait timeout elapses. workspace_launch_app and workspace_run_app accept optional names, workspace_list_apps can filter by app name or running pid or app_id, and named apps can be referenced anywhere an app target is accepted, including logs, waits, kill dry-runs, kills, and window app_id filters. workspace_launch_app, workspace_run_profile_setup, workspace_focus_window, workspace_focus_matching_window, workspace_close_window, workspace_close_matching_window, workspace_move_window, workspace_resize_window, workspace_raise_window, workspace_minimize_window, workspace_show_window, workspace_click, workspace_click_window, workspace_move_pointer, workspace_move_pointer_window, workspace_drag, workspace_drag_window, workspace_scroll, workspace_scroll_window, workspace_key, workspace_key_window, workspace_type_text, workspace_type_window, workspace_set_clipboard, workspace_get_clipboard, workspace_paste_text, and workspace_paste_window run only inside the agent workspace; they do not target the user's host desktop. Use workspace_wait_window, workspace_active_window, workspace_pointer, workspace_observe, workspace_focus_matching_window, workspace_move_window, workspace_resize_window, workspace_raise_window, workspace_minimize_window, workspace_show_window, workspace_click_window, workspace_move_pointer_window, workspace_drag_window, workspace_scroll_window, workspace_key_window, workspace_type_window, or workspace_paste_window after launching GUI apps. Prefer window-targeted tools when acting on a specific app window rather than the workspace root or current focus. Window match filters accept title_contains, class_contains, pid, or app_id; class_contains matches wm_class and wm_instance. Use workspace_move_window, workspace_resize_window, workspace_raise_window, workspace_minimize_window, and workspace_show_window to arrange app windows before screenshots or repeated QA interactions. workspace_show_window match filters include hidden windows, so it can restore minimized apps by title/class/pid/app without first listing its raw X11 id. Use workspace_list_windows with title_contains, class_contains, pid, or app_id filters to inspect specific current app windows. Use workspace_list_windows or workspace_observe with include_hidden=true when a minimized or hidden app needs to be found again; returned windows include wm_class, wm_instance, and app_id when X11/process metadata is available. Use workspace_paste_text or workspace_paste_window when inserting long text is more reliable than synthetic typing. Use workspace_run_profile_setup with wait=true when setup command completion matters; set kill_on_timeout=true to clean up timed-out setup commands. Use workspace_status or workspace_observe when a full live app snapshot is useful. Use workspace_observe, workspace_screenshot, workspace_screenshot_window, workspace_list_apps, workspace_browser_targets, workspace_browser_snapshot, workspace_list_windows, workspace_active_window, workspace_pointer, workspace_wait_app, workspace_read_app_log, workspace_get_clipboard, and workspace_events to inspect the workspace before acting. For incremental event polling, pass workspace_events since_sequence with the last seen event sequence. workspace_screenshot_window captures a specific app window by id/title/class/pid/app filters. workspace_read_app_log can read saved stdout/stderr after a workspace has stopped when its manifest remains on disk. workspace_events records IPC activity without storing raw typed text, raw clipboard-set text, or raw pasted text, and can read saved event history after a workspace has stopped. workspace_close_window, workspace_close_matching_window, workspace_kill_app, workspace_minimize_window, and workspace_show_window affect only workspace-local windows/apps. workspace_close_window and workspace_close_matching_window with dry_run=true resolve the targeted window without closing it. workspace_kill_app with dry_run=true resolves the matched app without terminating it. workspace_stop with dry_run=true previews currently running apps without stopping; without dry_run it terminates the workspace and apps launched inside it, then waits for the daemon IPC socket to close. Use workspace_batch to run several steps (input, window, launch, ui_* and screenshot) in one call with one screenshot at the end, returned as an image; check recipe_list at the start of a task, run a matching recipe with recipe_run, and save a job that worked with recipe_save from_events_since. Use workspace_ui_tree, workspace_ui_find and workspace_ui_read to read GTK and Qt apps through the workspace's own AT-SPI bus, and workspace_ui_invoke and workspace_ui_set_value to press elements and set text without moving the pointer."
 )]
 impl ServerHandler for AgentWorkspaceLinux {
     // overridden so advertised tool schemas pass strict validators — the macro
@@ -8582,6 +8926,148 @@ fn mcp_action_catalog() -> McpActionCatalog {
                 "Allowed while live control is read_only or paused.",
                 "Use to show what the safety stop would terminate.",
             ),
+            mcp_action(
+                "workspace_batch",
+                "input",
+                false,
+                true,
+                false,
+                false,
+                false,
+                "blocked_when_not_active",
+                "Runs a list of input, window, launch and ui steps inside the workspace, then one screenshot. Live control is checked before every step; launch steps obey the app allowlist.",
+            )
+            .with_parameter_note(
+                "recordable",
+                "true",
+                "Stores typed, pasted and set text of each step in the workspace event log instead of its length only.",
+                "No live-control change.",
+                "Set only when the user wants this job saved as a recipe and the text is not secret.",
+            ),
+            mcp_action(
+                "workspace_ui_tree",
+                "observation",
+                true,
+                false,
+                false,
+                true,
+                false,
+                "observation_allowed",
+                "Reads an app's accessibility tree on the workspace's own AT-SPI bus.",
+            ),
+            mcp_action(
+                "workspace_ui_find",
+                "observation",
+                true,
+                false,
+                false,
+                true,
+                false,
+                "observation_allowed",
+                "Finds accessibility elements by name, role or id on the workspace's own AT-SPI bus.",
+            ),
+            mcp_action(
+                "workspace_ui_read",
+                "observation",
+                true,
+                false,
+                false,
+                true,
+                false,
+                "observation_allowed",
+                "Reads one accessibility element's text, value, states and actions.",
+            ),
+            mcp_action(
+                "workspace_ui_invoke",
+                "input",
+                false,
+                true,
+                false,
+                false,
+                false,
+                "blocked_when_not_active",
+                "Does an element's default accessibility action, such as pressing a button.",
+            ),
+            mcp_action(
+                "workspace_ui_set_value",
+                "input",
+                false,
+                true,
+                false,
+                true,
+                false,
+                "blocked_when_not_active",
+                "Sets an element's text or value through accessibility, typing it when the toolkit refuses.",
+            ),
+            mcp_action(
+                "recipe_list",
+                "recipe",
+                true,
+                false,
+                false,
+                true,
+                false,
+                "always_allowed",
+                "Lists saved recipes with their run counters.",
+            ),
+            mcp_action(
+                "recipe_get",
+                "recipe",
+                true,
+                false,
+                false,
+                true,
+                false,
+                "always_allowed",
+                "Returns one saved recipe.",
+            ),
+            mcp_action(
+                "recipe_save",
+                "recipe",
+                false,
+                true,
+                false,
+                false,
+                false,
+                "blocked_when_not_active",
+                "Writes a recipe to the recipe book; session window ids are stripped.",
+            )
+            .with_parameter_note(
+                "replace",
+                "true",
+                "Overwrites an existing recipe of the same name, keeping its run counters.",
+                "Blocked unless live control is active.",
+                "Use to repair a recipe that failed.",
+            ),
+            mcp_action(
+                "recipe_run",
+                "input",
+                false,
+                true,
+                false,
+                false,
+                false,
+                "blocked_when_not_active",
+                "Runs a saved recipe as a batch inside the workspace and updates its counters. Live control is checked before every step; launch steps obey the app allowlist.",
+            ),
+            mcp_action(
+                "recipe_delete",
+                "recipe",
+                false,
+                true,
+                true,
+                true,
+                false,
+                "blocked_when_not_active",
+                "Deletes a saved recipe; requires confirm=true.",
+            )
+            .with_parameter_note(
+                "confirm",
+                "true",
+                "Required to delete the recipe file.",
+                "Blocked unless live control is active.",
+                "Ask the user before deleting a recipe they did not ask to remove.",
+            ),
         ],
     }
 }
@@ -8630,6 +9116,377 @@ impl McpActionInfo {
         });
         self
     }
+}
+
+fn run_step(
+    id: &str,
+    permissions: &McpPermissionState,
+    step: &serde_json::Value,
+    logged: bool,
+) -> Result<serde_json::Value> {
+    let env = actions::Env {
+        id,
+        permissions,
+        recordable: false,
+    };
+    let mut ctx = actions::Ctx::default();
+    if logged {
+        actions::run_logged(&env, 0, step, &mut ctx)
+    } else {
+        actions::run(&env, step, &mut ctx)
+    }
+}
+
+fn ui_tree(
+    id: &str,
+    permissions: &McpPermissionState,
+    step: &serde_json::Value,
+    max_depth: usize,
+    max_nodes: usize,
+    interactive_only: bool,
+) -> Result<serde_json::Value> {
+    actions::ui_tree(
+        &actions::Env {
+            id,
+            permissions,
+            recordable: false,
+        },
+        step,
+        max_depth.clamp(1, 60),
+        max_nodes.clamp(1, 20_000),
+        interactive_only,
+    )
+}
+
+fn step_result(result: Result<serde_json::Value>) -> WorkspaceStepResult {
+    match result {
+        Ok(result) => WorkspaceStepResult {
+            ok: true,
+            message: "done".to_string(),
+            result: Some(result),
+            recovery_hints: Vec::new(),
+        },
+        Err(error) => {
+            let message = format!("{error:#}");
+            WorkspaceStepResult {
+                ok: false,
+                recovery_hints: recovery_hints_for_message(&message),
+                message,
+                result: None,
+            }
+        }
+    }
+}
+
+fn recipe_result(dir: PathBuf, result: Result<(String, serde_json::Value)>) -> RecipeResult {
+    match result {
+        Ok((message, result)) => RecipeResult {
+            ok: true,
+            message,
+            dir,
+            result: Some(result),
+            recovery_hints: Vec::new(),
+        },
+        Err(error) => {
+            let message = format!("{error:#}");
+            RecipeResult {
+                ok: false,
+                recovery_hints: recovery_hints_for_message(&message),
+                message,
+                dir,
+                result: None,
+            }
+        }
+    }
+}
+
+fn batch_failure(error: anyhow::Error) -> CallToolResult {
+    let message = format!("{error:#}");
+    CallToolResult::structured(serde_json::json!({
+        "ok": false,
+        "recovery_hints": recovery_hints_for_message(&message),
+        "message": message,
+    }))
+}
+
+/// The batch report as structured content, plus every screenshot it took as
+/// an MCP image block. The PNG paths stay in the report.
+fn batch_result(out: recipes::BatchOut, max_width: Option<u32>) -> CallToolResult {
+    let mut report = out.report;
+    let mut images = Vec::new();
+    for shot in &out.shots {
+        match png_for_client(&shot.path, max_width) {
+            Ok((data, width, height)) => {
+                if let Some(screenshot) = report.get_mut("screenshot") {
+                    if screenshot.get("path") == Some(&serde_json::json!(shot.path)) {
+                        screenshot["image_width"] = width.into();
+                        screenshot["image_height"] = height.into();
+                    }
+                }
+                images.push(rmcp::model::ContentBlock::image(data, "image/png"));
+            }
+            Err(error) => {
+                report["image_error"] = format!("{error:#}").into();
+            }
+        }
+    }
+    let mut result = CallToolResult::structured(report);
+    result.content.extend(images);
+    result
+}
+
+/// Base64 PNG of a screenshot file, scaled down to max_width when it is wider.
+fn png_for_client(path: &std::path::Path, max_width: Option<u32>) -> Result<(String, u32, u32)> {
+    let bytes = std::fs::read(path)?;
+    let (bytes, width, height) = match max_width.filter(|width| *width >= 64) {
+        Some(max_width) => {
+            let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?;
+            if image.width() > max_width {
+                let height = (u64::from(image.height()) * u64::from(max_width)
+                    / u64::from(image.width().max(1)))
+                .max(1) as u32;
+                let scaled =
+                    image.resize_exact(max_width, height, image::imageops::FilterType::Triangle);
+                let mut out = std::io::Cursor::new(Vec::new());
+                scaled.write_to(&mut out, image::ImageFormat::Png)?;
+                (out.into_inner(), max_width, height)
+            } else {
+                let (width, height) = (image.width(), image.height());
+                (bytes, width, height)
+            }
+        }
+        None => {
+            let size = image::ImageReader::with_format(
+                std::io::Cursor::new(&bytes),
+                image::ImageFormat::Png,
+            )
+            .into_dimensions()?;
+            (bytes, size.0, size.1)
+        }
+    };
+    Ok((base64_encode(&bytes), width, height))
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let triple = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for index in 0..4 {
+            if index <= chunk.len() {
+                out.push(ALPHABET[(triple >> (18 - 6 * index) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A window inside the workspace, for the workspace_ui_* tools.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+struct WorkspaceUiTarget {
+    /// X11 window id from workspace_list_windows.
+    window_id: Option<String>,
+    title_contains: Option<String>,
+    class_contains: Option<String>,
+    pid: Option<u32>,
+    /// App id or launch name from workspace_launch_app.
+    app_id: Option<String>,
+}
+
+impl WorkspaceUiTarget {
+    fn to_step(&self, action: &str) -> serde_json::Value {
+        let mut step = serde_json::json!({ "action": action });
+        for (key, value) in [
+            ("window_id", self.window_id.clone()),
+            ("title_contains", self.title_contains.clone()),
+            ("class_contains", self.class_contains.clone()),
+            ("app_id", self.app_id.clone()),
+        ] {
+            if let Some(value) = value {
+                step[key] = value.into();
+            }
+        }
+        if let Some(pid) = self.pid {
+            step["pid"] = pid.into();
+        }
+        step
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct WorkspaceUiTreeParams {
+    id: Option<String>,
+    #[serde(flatten)]
+    target: WorkspaceUiTarget,
+    /// Levels below the window to read (default 30).
+    max_depth: Option<usize>,
+    /// Elements to visit at most (default 400).
+    max_nodes: Option<usize>,
+    /// Only elements that take focus, an action or text (default true).
+    interactive_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct WorkspaceUiParams {
+    id: Option<String>,
+    #[serde(flatten)]
+    target: WorkspaceUiTarget,
+    /// Accessible name, exact and case-insensitive.
+    name: Option<String>,
+    /// Part of the accessible name, case-insensitive.
+    name_contains: Option<String>,
+    /// AT-SPI role, such as button, text, check box, menu item, combo box.
+    role: Option<String>,
+    /// The toolkit's accessible id, where the app sets one.
+    automation_id: Option<String>,
+    /// Which match to use when several match (0-based, default 0).
+    index: Option<usize>,
+    /// Levels below the window to search (default 30).
+    max_depth: Option<usize>,
+    /// For workspace_ui_invoke: the action to do, from workspace_ui_read
+    /// actions. Default: click, press, activate or toggle, or the only one.
+    action_name: Option<String>,
+}
+
+impl WorkspaceUiParams {
+    fn to_step(&self, action: &str) -> serde_json::Value {
+        let mut step = self.target.to_step(action);
+        for (key, value) in [
+            ("name", self.name.clone()),
+            ("name_contains", self.name_contains.clone()),
+            ("role", self.role.clone()),
+            ("automation_id", self.automation_id.clone()),
+            ("action_name", self.action_name.clone()),
+        ] {
+            if let Some(value) = value {
+                step[key] = value.into();
+            }
+        }
+        if let Some(index) = self.index {
+            step["index"] = index.into();
+        }
+        if let Some(depth) = self.max_depth {
+            step["max_depth"] = depth.into();
+        }
+        step
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct WorkspaceUiSetValueParams {
+    #[serde(flatten)]
+    element: WorkspaceUiParams,
+    /// The new text, or a number for value elements.
+    value: String,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+struct WorkspaceStepResult {
+    ok: bool,
+    message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recovery_hints: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct WorkspaceBatchParams {
+    id: Option<String>,
+    /// Steps run in order, each an object with "action" and its fields, for example
+    /// {"action":"launch","command":"gnome-text-editor","name":"editor","wait_window":true},
+    /// {"action":"click","x":412,"y":96}, {"action":"key","key":"s","modifiers":"ctrl"},
+    /// {"action":"type","text":"..."}, {"action":"wait_window","title_contains":"Save","timeout_ms":5000},
+    /// {"action":"ui_invoke","name":"Save","role":"button"}, {"action":"ui_set_value","role":"text","value":"..."},
+    /// {"action":"wait","ms":300}, {"action":"screenshot"}.
+    steps: Vec<serde_json::Value>,
+    /// Stop at the first failing step (default true).
+    stop_on_error: Option<bool>,
+    /// Take one screenshot after the last step (default true).
+    screenshot: Option<bool>,
+    /// Scale returned images down to this width in pixels; the PNG files keep full size.
+    max_width: Option<u32>,
+    /// Log typed, pasted and set text in the workspace event log as given, so
+    /// recipe_save from_events_since can replay it. Default false: only its
+    /// length is kept and recipe_save turns it into params.
+    #[serde(default)]
+    recordable: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct RecipeDirParams {
+    /// Recipe folder; default AGENT_WORKSPACE_RECIPES or ~/.local/share/agent-workspace-linux/recipes.
+    dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct RecipeNameParams {
+    name: String,
+    dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct RecipeDeleteParams {
+    name: String,
+    dir: Option<String>,
+    /// Must be true to delete.
+    #[serde(default)]
+    confirm: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct RecipeRunParams {
+    id: Option<String>,
+    name: String,
+    /// Values for the recipe's {{params}}.
+    params: Option<serde_json::Map<String, serde_json::Value>>,
+    dir: Option<String>,
+    /// Scale returned images down to this width in pixels.
+    max_width: Option<u32>,
+    /// Log the text this run types as given (see workspace_batch).
+    #[serde(default)]
+    recordable: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+struct RecipeSaveParams {
+    /// Workspace whose event log gives the steps (with from_events_since).
+    id: Option<String>,
+    name: String,
+    /// When to use it, in the user's own words (any language).
+    use_when: Option<String>,
+    /// What must be true before running.
+    before: Option<String>,
+    /// How to tell it worked.
+    check: Option<String>,
+    /// Param names with default values (null = recipe_run must give it); steps use {{name}}.
+    params: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The steps. Leave out to take the successful steps logged after from_events_since.
+    steps: Option<Vec<serde_json::Value>>,
+    /// Event sequence number, such as events_since from a workspace_batch result.
+    from_events_since: Option<u64>,
+    /// Window size the coordinates were recorded at, [width, height].
+    window_size: Option<[i32; 2]>,
+    notes: Option<String>,
+    /// Replace an existing recipe of this name, keeping its run counters.
+    #[serde(default)]
+    replace: bool,
+    dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+struct RecipeResult {
+    ok: bool,
+    message: String,
+    dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recovery_hints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -11195,6 +12052,8 @@ mod tests {
                 "workspace_open_viewer",
                 &["viewer::open_viewer", "&self.permissions"],
             ),
+            ("workspace_batch", &["permissions: &self.permissions"]),
+            ("recipe_run", &["permissions: &self.permissions"]),
         ];
 
         for (tool, validators) in expected_validators {

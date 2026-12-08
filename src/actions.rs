@@ -1,0 +1,1062 @@
+//! One step executor shared by workspace_batch, recipe_run and the
+//! workspace_ui_* tools. Steps use the same JSON shape as the Windows and
+//! macOS workspaces, so a recipe book moves between them. Every executed step
+//! is written to the workspace event log as a "step" event; text the step
+//! types, pastes or sets is stored only when the batch is recordable.
+use crate::atspi::{self, Scope, Selector, SetValue, Tree};
+use crate::permissions::McpPermissionState;
+use crate::workspace::{
+    self, EnvVar, IpcResponse, LaunchSpec, ScrollDirection, WorkspaceScreenshot, WorkspaceStatus,
+    WorkspaceWindow,
+};
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Map, Value};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+pub const STEP_ACTIONS: &[&str] = &[
+    "click",
+    "double_click",
+    "right_click",
+    "move",
+    "drag",
+    "scroll",
+    "key",
+    "keys",
+    "type",
+    "paste",
+    "set_text",
+    "wait",
+    "wait_window",
+    "wait_window_gone",
+    "focus_window",
+    "move_window",
+    "resize_window",
+    "maximize_window",
+    "close_window",
+    "launch",
+    "ui_find",
+    "ui_invoke",
+    "ui_set_value",
+    "ui_read",
+    "ui_focus",
+    "ui_wait",
+    "screenshot",
+];
+
+/// What every step of one batch shares.
+pub struct Env<'a> {
+    pub id: &'a str,
+    pub permissions: &'a McpPermissionState,
+    /// Store typed, pasted and set text in the event log as given.
+    pub recordable: bool,
+}
+
+#[derive(Default)]
+pub struct Ctx {
+    /// Window of the previous window-targeted step; keyboard and ui steps
+    /// without a target go there.
+    pub last_window: Option<WorkspaceWindow>,
+    pub shots: Vec<WorkspaceScreenshot>,
+    status: Option<WorkspaceStatus>,
+}
+
+impl Ctx {
+    fn status(&mut self, id: &str) -> Result<&WorkspaceStatus> {
+        if self.status.is_none() {
+            self.status = Some(workspace::status_workspace(id)?);
+        }
+        Ok(self.status.as_ref().expect("status was just set"))
+    }
+}
+
+fn text<'a>(step: &'a Value, key: &str) -> Option<&'a str> {
+    step.get(key).and_then(Value::as_str)
+}
+
+fn int(step: &Value, key: &str) -> Option<i64> {
+    step.get(key).and_then(|value| {
+        value
+            .as_i64()
+            .or_else(|| value.as_f64().map(|number| number.round() as i64))
+            .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+    })
+}
+
+fn flag(step: &Value, key: &str) -> Option<bool> {
+    step.get(key).and_then(Value::as_bool)
+}
+
+fn need_int(step: &Value, key: &str, action: &str) -> Result<i32> {
+    let value = int(step, key).ok_or_else(|| anyhow!("{action} needs {key}"))?;
+    i32::try_from(value).map_err(|_| anyhow!("{key} is out of range"))
+}
+
+/// Turn a failed IPC response into an error.
+fn checked(response: Result<IpcResponse>) -> Result<IpcResponse> {
+    let response = response?;
+    if !response.ok {
+        bail!("{}", response.message);
+    }
+    Ok(response)
+}
+
+fn window_brief(window: &WorkspaceWindow) -> Value {
+    json!({"id": window.id, "title": window.title, "app_id": window.app_id})
+}
+
+/// The window a step names: "window": {...} or the same keys on the step.
+/// "app" is the launch name or app id.
+#[derive(Debug, Clone, Default)]
+pub struct Target {
+    pub window_id: Option<String>,
+    pub title_contains: Option<String>,
+    pub class_contains: Option<String>,
+    pub pid: Option<u32>,
+    pub app_id: Option<String>,
+}
+
+impl Target {
+    pub fn of(step: &Value) -> Self {
+        let window = step.get("window").filter(|value| value.is_object());
+        let get = |key: &str| -> Option<Value> {
+            window
+                .and_then(|window| window.get(key))
+                .or_else(|| step.get(key))
+                .filter(|value| !value.is_null())
+                .cloned()
+        };
+        let string = |key: &str| {
+            get(key).and_then(|value| match value {
+                Value::String(text) if !text.is_empty() => Some(text),
+                Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            })
+        };
+        Self {
+            window_id: string("window_id"),
+            title_contains: string("title_contains"),
+            class_contains: string("class_contains"),
+            pid: get("pid")
+                .and_then(|value| value.as_u64())
+                .and_then(|pid| u32::try_from(pid).ok()),
+            app_id: string("app_id").or_else(|| string("app")),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.window_id.is_none()
+            && self.title_contains.is_none()
+            && self.class_contains.is_none()
+            && self.pid.is_none()
+            && self.app_id.is_none()
+    }
+
+    fn last(ctx: &Ctx) -> Self {
+        Self {
+            window_id: ctx.last_window.as_ref().map(|window| window.id.clone()),
+            ..Self::default()
+        }
+    }
+
+    /// The step's own target, else the previous step's window.
+    fn or_last(step: &Value, ctx: &Ctx) -> Self {
+        let target = Self::of(step);
+        if target.is_empty() {
+            Self::last(ctx)
+        } else {
+            target
+        }
+    }
+}
+
+fn remember(ctx: &mut Ctx, response: &IpcResponse) -> Option<Value> {
+    let window = response
+        .windows
+        .as_ref()
+        .and_then(|windows| windows.first())
+        .or(response.active_window.as_ref())?
+        .clone();
+    let brief = window_brief(&window);
+    ctx.last_window = Some(window);
+    Some(brief)
+}
+
+fn summary(ctx: &mut Ctx, response: &IpcResponse, mut detail: Map<String, Value>) -> Value {
+    if let Some(window) = remember(ctx, response) {
+        detail.insert("window".into(), window);
+    }
+    Value::Object(detail)
+}
+
+/// Resolve the step's window (or the previous one, or the active one).
+fn resolve_window(env: &Env<'_>, step: &Value, ctx: &mut Ctx) -> Result<Option<WorkspaceWindow>> {
+    let target = Target::or_last(step, ctx);
+    if target.is_empty() {
+        let response = checked(workspace::active_window(env.id))?;
+        return Ok(response.active_window);
+    }
+    let response = checked(workspace::list_windows(
+        env.id,
+        false,
+        target.title_contains.clone(),
+        target.class_contains.clone(),
+        target.pid,
+        target.app_id.clone(),
+    ))?;
+    let windows = response.windows.unwrap_or_default();
+    let window = match &target.window_id {
+        Some(id) => windows.into_iter().find(|window| &window.id == id),
+        None => windows.into_iter().next(),
+    };
+    match window {
+        Some(window) => {
+            ctx.last_window = Some(window.clone());
+            Ok(Some(window))
+        }
+        None => bail!(
+            "no visible workspace window matches {}",
+            describe_target(&target)
+        ),
+    }
+}
+
+fn describe_target(target: &Target) -> String {
+    let mut parts = Vec::new();
+    if let Some(id) = &target.window_id {
+        parts.push(format!("window_id={id}"));
+    }
+    if let Some(title) = &target.title_contains {
+        parts.push(format!("title_contains={title:?}"));
+    }
+    if let Some(class) = &target.class_contains {
+        parts.push(format!("class_contains={class:?}"));
+    }
+    if let Some(pid) = target.pid {
+        parts.push(format!("pid={pid}"));
+    }
+    if let Some(app) = &target.app_id {
+        parts.push(format!("app={app:?}"));
+    }
+    parts.join(", ")
+}
+
+/// The accessibility tree of the step's window app.
+fn tree(env: &Env<'_>, step: &Value, ctx: &mut Ctx) -> Result<Tree> {
+    let window = resolve_window(env, step, ctx)?;
+    let scope = Scope {
+        pid: window.as_ref().and_then(|window| window.pid),
+        window_title: window.as_ref().map(|window| window.title.clone()),
+        window_origin: window
+            .as_ref()
+            .map(|window| (window.geometry.x, window.geometry.y)),
+    };
+    let status = ctx.status(env.id)?.clone();
+    Tree::open(&status, scope)
+}
+
+fn modifier(name: &str) -> Result<&'static str> {
+    Ok(match name.trim().to_lowercase().as_str() {
+        "ctrl" | "control" => "ctrl",
+        "shift" => "shift",
+        "alt" | "option" | "opt" => "alt",
+        "super" | "cmd" | "command" | "win" | "windows" | "meta" | "logo" => "super",
+        other => bail!("unknown modifier {other:?}; use ctrl, shift, alt or super"),
+    })
+}
+
+/// xdotool key names for the key words the sibling workspaces use.
+fn key_name(name: &str) -> String {
+    let lower = name.trim().to_lowercase();
+    let mapped = match lower.as_str() {
+        "enter" | "return" => "Return",
+        "esc" | "escape" => "Escape",
+        "tab" => "Tab",
+        "backspace" | "back" => "BackSpace",
+        "delete" | "del" => "Delete",
+        "insert" | "ins" => "Insert",
+        "space" | " " => "space",
+        "up" => "Up",
+        "down" => "Down",
+        "left" => "Left",
+        "right" => "Right",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" | "page_up" | "pgup" | "prior" => "Prior",
+        "pagedown" | "page_down" | "pgdn" | "next" => "Next",
+        "menu" | "apps" => "Menu",
+        "ctrl" | "control" => "ctrl",
+        "shift" => "shift",
+        "alt" => "alt",
+        "super" | "cmd" | "command" | "win" => "super",
+        _ => {
+            if let Some(number) = lower
+                .strip_prefix('f')
+                .and_then(|rest| rest.parse::<u8>().ok())
+            {
+                if (1..=24).contains(&number) {
+                    return format!("F{number}");
+                }
+            }
+            return name.trim().to_string();
+        }
+    };
+    mapped.to_string()
+}
+
+/// "key" plus "modifiers" ("ctrl+shift", "ctrl,shift" or ["ctrl","shift"])
+/// as one xdotool chord.
+pub fn key_chord(step: &Value) -> Result<String> {
+    let key = text(step, "key")
+        .filter(|key| !key.trim().is_empty())
+        .ok_or_else(|| anyhow!("key needs \"key\""))?;
+    let mut parts: Vec<String> = Vec::new();
+    match step.get("modifiers") {
+        Some(Value::String(mods)) => {
+            for part in mods
+                .split(['+', ','])
+                .filter(|part| !part.trim().is_empty())
+            {
+                parts.push(modifier(part)?.to_string());
+            }
+        }
+        Some(Value::Array(mods)) => {
+            for part in mods.iter().filter_map(Value::as_str) {
+                parts.push(modifier(part)?.to_string());
+            }
+        }
+        _ => {}
+    }
+    if key.len() > 1 && key.contains('+') {
+        parts.extend(key.split('+').map(key_name));
+    } else {
+        parts.push(key_name(key));
+    }
+    Ok(parts.join("+"))
+}
+
+fn send_key(env: &Env<'_>, target: &Target, chord: String) -> Result<IpcResponse> {
+    if target.is_empty() {
+        checked(workspace::key(env.id, chord))
+    } else {
+        checked(workspace::key_window(
+            env.id,
+            target.window_id.clone(),
+            target.title_contains.clone(),
+            target.class_contains.clone(),
+            target.pid,
+            target.app_id.clone(),
+            chord,
+            None,
+        ))
+    }
+}
+
+fn send_text(env: &Env<'_>, target: &Target, value: String) -> Result<IpcResponse> {
+    if target.is_empty() {
+        checked(workspace::type_text(env.id, value))
+    } else {
+        checked(workspace::type_window(
+            env.id,
+            target.window_id.clone(),
+            target.title_contains.clone(),
+            target.class_contains.clone(),
+            target.pid,
+            target.app_id.clone(),
+            value,
+            None,
+        ))
+    }
+}
+
+/// Finish a set_value that the toolkit refused over AT-SPI: focus the field,
+/// select its text and type the new text, then read it back.
+fn type_into(
+    env: &Env<'_>,
+    step: &Value,
+    ctx: &mut Ctx,
+    target: atspi::TypingTarget<'_>,
+    value: &str,
+) -> Result<Value> {
+    target.focus()?;
+    let keys = Target::or_last(step, ctx);
+    send_key(env, &keys, "ctrl+a".to_string())?;
+    if value.is_empty() {
+        send_key(env, &keys, "BackSpace".to_string())?;
+    } else {
+        send_text(env, &keys, value.to_string())?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let now = target.text().unwrap_or_default();
+        if now == value {
+            return Ok(target.result("typed"));
+        }
+        if Instant::now() >= deadline {
+            bail!("typed the value but the field reads back {} characters, not the {} given; check the field", now.chars().count(), value.chars().count());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn depth(step: &Value, default: usize) -> usize {
+    int(step, "max_depth")
+        .map(|depth| depth.clamp(1, 60) as usize)
+        .unwrap_or(default)
+}
+
+fn scroll_direction(step: &Value) -> Result<(ScrollDirection, u8)> {
+    let amount = int(step, "amount");
+    let clicks = int(step, "clicks");
+    let direction = match text(step, "direction").map(str::to_lowercase).as_deref() {
+        Some("up") => ScrollDirection::Up,
+        Some("down") => ScrollDirection::Down,
+        Some("left") => ScrollDirection::Left,
+        Some("right") => ScrollDirection::Right,
+        Some(other) => bail!("unknown scroll direction {other:?}"),
+        // Wheel clicks as the sibling workspaces count them: negative is down.
+        None if clicks.unwrap_or(-3) < 0 => ScrollDirection::Down,
+        None => ScrollDirection::Up,
+    };
+    let ticks = amount.or(clicks.map(i64::abs)).unwrap_or(3).clamp(1, 100) as u8;
+    Ok((direction, ticks))
+}
+
+fn launch_spec(step: &Value) -> Result<LaunchSpec> {
+    let mut command: Vec<String> = match step.get("command") {
+        Some(Value::String(program)) if !program.trim().is_empty() => vec![program.clone()],
+        Some(Value::Array(argv)) => argv
+            .iter()
+            .filter_map(|part| part.as_str().map(str::to_string))
+            .collect(),
+        _ => bail!("launch needs \"command\""),
+    };
+    if let Some(Value::Array(args)) = step.get("args") {
+        command.extend(
+            args.iter()
+                .filter_map(|arg| arg.as_str().map(str::to_string)),
+        );
+    }
+    if command.is_empty() {
+        bail!("launch needs \"command\"");
+    }
+    Ok(LaunchSpec {
+        command,
+        name: text(step, "name").map(str::to_string),
+        profile_id: None,
+        cwd: text(step, "cwd").map(PathBuf::from),
+        env: match step.get("env") {
+            Some(Value::Object(vars)) => vars
+                .iter()
+                .map(|(name, value)| EnvVar {
+                    name: name.clone(),
+                    value: value
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| value.to_string()),
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
+    })
+}
+
+/// Execute one step. Returns a small JSON detail on success.
+pub fn run(env: &Env<'_>, step: &Value, ctx: &mut Ctx) -> Result<Value> {
+    if !step.is_object() {
+        bail!("a step is an object with an \"action\"");
+    }
+    let action = text(step, "action")
+        .ok_or_else(|| anyhow!("step needs an \"action\""))?
+        .to_ascii_lowercase();
+    let id = env.id;
+    let out = match action.as_str() {
+        "click" | "double_click" | "right_click" | "move" => {
+            let x = need_int(step, "x", &action)?;
+            let y = need_int(step, "y", &action)?;
+            let target = Target::of(step);
+            let button = match (action.as_str(), text(step, "button")) {
+                ("right_click", _) | (_, Some("right")) => 3,
+                (_, Some("middle")) => 2,
+                _ => 1,
+            };
+            let count = if action == "double_click" || flag(step, "double") == Some(true) {
+                2
+            } else {
+                int(step, "count").unwrap_or(1).clamp(1, 3) as u8
+            };
+            let response = match (action.as_str(), target.is_empty()) {
+                ("move", true) => checked(workspace::move_pointer(id, x, y))?,
+                ("move", false) => checked(workspace::move_pointer_window(
+                    id,
+                    target.window_id,
+                    target.title_contains,
+                    target.class_contains,
+                    target.pid,
+                    target.app_id,
+                    x,
+                    y,
+                    None,
+                ))?,
+                (_, true) => checked(workspace::click(id, x, y, Some(button), Some(count)))?,
+                (_, false) => checked(workspace::click_window(
+                    id,
+                    target.window_id,
+                    target.title_contains,
+                    target.class_contains,
+                    target.pid,
+                    target.app_id,
+                    x,
+                    y,
+                    Some(button),
+                    Some(count),
+                    None,
+                ))?,
+            };
+            let key = if action == "move" { "moved" } else { "clicked" };
+            let mut detail = Map::new();
+            detail.insert(key.into(), json!([x, y]));
+            summary(ctx, &response, detail)
+        }
+        "drag" => {
+            let from_x = int(step, "x")
+                .or_else(|| int(step, "from_x"))
+                .ok_or_else(|| anyhow!("drag needs x"))? as i32;
+            let from_y = int(step, "y")
+                .or_else(|| int(step, "from_y"))
+                .ok_or_else(|| anyhow!("drag needs y"))? as i32;
+            let to_x = need_int(step, "to_x", "drag")?;
+            let to_y = need_int(step, "to_y", "drag")?;
+            let target = Target::of(step);
+            let response = if target.is_empty() {
+                checked(workspace::drag(id, from_x, from_y, to_x, to_y, None))?
+            } else {
+                checked(workspace::drag_window(
+                    id,
+                    target.window_id,
+                    target.title_contains,
+                    target.class_contains,
+                    target.pid,
+                    target.app_id,
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    None,
+                    None,
+                ))?
+            };
+            let mut detail = Map::new();
+            detail.insert("dragged".into(), json!([[from_x, from_y], [to_x, to_y]]));
+            summary(ctx, &response, detail)
+        }
+        "scroll" => {
+            let (direction, amount) = scroll_direction(step)?;
+            let target = Target::of(step);
+            let response = if target.is_empty() {
+                let (x, y) = match (int(step, "x"), int(step, "y")) {
+                    (Some(x), Some(y)) => (x as i32, y as i32),
+                    _ => {
+                        let status = ctx.status(id)?;
+                        (status.width as i32 / 2, status.height as i32 / 2)
+                    }
+                };
+                checked(workspace::scroll(id, x, y, direction, Some(amount)))?
+            } else {
+                let (x, y) = match (int(step, "x"), int(step, "y")) {
+                    (Some(x), Some(y)) => (x as i32, y as i32),
+                    _ => {
+                        let window = resolve_window(env, step, ctx)?
+                            .ok_or_else(|| anyhow!("scroll needs x and y"))?;
+                        (
+                            window.geometry.width as i32 / 2,
+                            window.geometry.height as i32 / 2,
+                        )
+                    }
+                };
+                checked(workspace::scroll_window(
+                    id,
+                    target.window_id,
+                    target.title_contains,
+                    target.class_contains,
+                    target.pid,
+                    target.app_id,
+                    x,
+                    y,
+                    direction,
+                    Some(amount),
+                    None,
+                ))?
+            };
+            let mut detail = Map::new();
+            detail.insert(
+                "scrolled".into(),
+                json!({"amount": amount, "direction": format!("{direction:?}").to_lowercase()}),
+            );
+            summary(ctx, &response, detail)
+        }
+        "key" => {
+            let chord = key_chord(step)?;
+            let target = Target::or_last(step, ctx);
+            let repeat = int(step, "repeat").unwrap_or(1).clamp(1, 100);
+            let mut response = None;
+            for _ in 0..repeat {
+                response = Some(send_key(env, &target, chord.clone())?);
+            }
+            let mut detail = Map::new();
+            detail.insert("key".into(), json!(chord));
+            if repeat > 1 {
+                detail.insert("repeat".into(), json!(repeat));
+            }
+            summary(ctx, &response.expect("at least one key"), detail)
+        }
+        "keys" => {
+            // A run of plain keys, such as an app's single-letter shortcuts.
+            let sequence = text(step, "keys")
+                .filter(|keys| !keys.is_empty())
+                .ok_or_else(|| anyhow!("keys needs \"keys\""))?;
+            let target = Target::or_last(step, ctx);
+            let mut response = None;
+            for character in sequence.chars() {
+                let name = if character == ' ' {
+                    "space".to_string()
+                } else {
+                    character.to_string()
+                };
+                response = Some(send_key(env, &target, name)?);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            let mut detail = Map::new();
+            detail.insert("key_count".into(), json!(sequence.chars().count()));
+            summary(ctx, &response.expect("at least one key"), detail)
+        }
+        "type" | "type_text" => {
+            let value = text(step, "text")
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| anyhow!("type needs \"text\""))?;
+            let target = Target::or_last(step, ctx);
+            let response = send_text(env, &target, value.to_string())?;
+            let mut detail = Map::new();
+            detail.insert("typed_chars".into(), json!(value.chars().count()));
+            summary(ctx, &response, detail)
+        }
+        "paste" | "paste_text" => {
+            let value = text(step, "text")
+                .ok_or_else(|| anyhow!("paste needs \"text\""))?
+                .to_string();
+            let key = text(step, "paste_key").map(str::to_string);
+            let target = Target::or_last(step, ctx);
+            let chars = value.chars().count();
+            let response = if target.is_empty() {
+                checked(workspace::paste_text(id, value, key))?
+            } else {
+                checked(workspace::paste_window(
+                    id,
+                    target.window_id,
+                    target.title_contains,
+                    target.class_contains,
+                    target.pid,
+                    target.app_id,
+                    value,
+                    key,
+                    None,
+                ))?
+            };
+            let mut detail = Map::new();
+            detail.insert("pasted_chars".into(), json!(chars));
+            summary(ctx, &response, detail)
+        }
+        "set_text" => {
+            let value = text(step, "text")
+                .ok_or_else(|| anyhow!("set_text needs \"text\""))?
+                .to_string();
+            let tree = tree(env, step, ctx)?;
+            match tree.set_focused_text(&value)? {
+                SetValue::Done(detail) => detail,
+                SetValue::NeedsTyping(target) => type_into(env, step, ctx, target, &value)?,
+            }
+        }
+        "wait" => {
+            let ms = int(step, "ms").unwrap_or(500).clamp(0, 60_000) as u64;
+            std::thread::sleep(Duration::from_millis(ms));
+            json!({"waited_ms": ms})
+        }
+        "wait_window" => {
+            let target = Target::of(step);
+            let timeout = int(step, "timeout_ms").unwrap_or(10_000).clamp(0, 120_000) as u64;
+            let response = checked(workspace::wait_window(
+                id,
+                target.title_contains,
+                target.class_contains,
+                target.pid,
+                target.app_id,
+                Some(timeout),
+            ))?;
+            summary(ctx, &response, Map::new())
+        }
+        "wait_window_gone" => {
+            let target = Target::of(step);
+            if target.is_empty() {
+                bail!("wait_window_gone needs title_contains, class_contains, app or pid");
+            }
+            let timeout = Duration::from_millis(
+                int(step, "timeout_ms").unwrap_or(10_000).clamp(0, 120_000) as u64,
+            );
+            let started = Instant::now();
+            loop {
+                let response = checked(workspace::list_windows(
+                    id,
+                    false,
+                    target.title_contains.clone(),
+                    target.class_contains.clone(),
+                    target.pid,
+                    target.app_id.clone(),
+                ))?;
+                let windows = response.windows.unwrap_or_default();
+                let left = windows
+                    .iter()
+                    .filter(|window| {
+                        target
+                            .window_id
+                            .as_ref()
+                            .is_none_or(|wanted| &window.id == wanted)
+                    })
+                    .count();
+                if left == 0 {
+                    break json!({"gone": true, "ms": started.elapsed().as_millis() as u64});
+                }
+                if started.elapsed() > timeout {
+                    bail!("window still there after {} ms", timeout.as_millis());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        "focus_window" => {
+            let target = Target::or_last(step, ctx);
+            let response = match (
+                &target.window_id,
+                target.title_contains.is_none()
+                    && target.class_contains.is_none()
+                    && target.pid.is_none()
+                    && target.app_id.is_none(),
+            ) {
+                (Some(window_id), true) => checked(workspace::focus_window(id, window_id.clone()))?,
+                _ if target.is_empty() => bail!("focus_window needs a window"),
+                _ => checked(workspace::focus_matching_window(
+                    id,
+                    target.title_contains,
+                    target.class_contains,
+                    target.pid,
+                    target.app_id,
+                    None,
+                ))?,
+            };
+            let mut detail = Map::new();
+            detail.insert("focused".into(), json!(true));
+            summary(ctx, &response, detail)
+        }
+        "move_window" | "resize_window" | "maximize_window" => {
+            let target = Target::or_last(step, ctx);
+            if target.is_empty() {
+                bail!("{action} needs a window");
+            }
+            let (position, size) = if action == "maximize_window" {
+                let status = ctx.status(id)?;
+                (Some((0, 0)), Some((status.width, status.height)))
+            } else {
+                let position = match (int(step, "x"), int(step, "y")) {
+                    (Some(x), Some(y)) => Some((x as i32, y as i32)),
+                    _ => None,
+                };
+                let size = match (int(step, "width"), int(step, "height")) {
+                    (Some(width), Some(height)) if width > 0 && height > 0 => {
+                        Some((width as u32, height as u32))
+                    }
+                    _ => None,
+                };
+                (position, size)
+            };
+            if position.is_none() && size.is_none() {
+                bail!("{action} needs x and y, or width and height");
+            }
+            let mut last = None;
+            if let Some((x, y)) = position {
+                last = Some(checked(workspace::move_window(
+                    id,
+                    target.window_id.clone(),
+                    target.title_contains.clone(),
+                    target.class_contains.clone(),
+                    target.pid,
+                    target.app_id.clone(),
+                    x,
+                    y,
+                    None,
+                ))?);
+            }
+            if let Some((width, height)) = size {
+                last = Some(checked(workspace::resize_window(
+                    id,
+                    target.window_id,
+                    target.title_contains,
+                    target.class_contains,
+                    target.pid,
+                    target.app_id,
+                    width,
+                    height,
+                    None,
+                ))?);
+            }
+            let mut detail = Map::new();
+            if let Some((x, y)) = position {
+                detail.insert("moved".into(), json!([x, y]));
+            }
+            if let Some((width, height)) = size {
+                detail.insert("resized".into(), json!([width, height]));
+            }
+            summary(ctx, &last.expect("moved or resized"), detail)
+        }
+        "close_window" => {
+            let target = Target::or_last(step, ctx);
+            let only_id = target.title_contains.is_none()
+                && target.class_contains.is_none()
+                && target.pid.is_none()
+                && target.app_id.is_none();
+            let response = match &target.window_id {
+                Some(window_id) if only_id => {
+                    checked(workspace::close_window(id, window_id.clone(), false))?
+                }
+                _ if target.is_empty() => bail!("close_window needs a window"),
+                _ => checked(workspace::close_matching_window(
+                    id,
+                    target.title_contains,
+                    target.class_contains,
+                    target.pid,
+                    target.app_id,
+                    None,
+                    false,
+                ))?,
+            };
+            ctx.last_window = None;
+            json!({"close_requested": true, "message": response.message})
+        }
+        "launch" => {
+            let spec = launch_spec(step)?;
+            env.permissions.validate_launch_spec(&spec)?;
+            let wait = flag(step, "wait_window").unwrap_or(false);
+            let timeout = int(step, "timeout_ms").map(|ms| ms.clamp(0, 120_000) as u64);
+            let response = checked(workspace::launch_app_with_options(
+                id, spec, wait, timeout, false,
+            ))?;
+            let app = response.apps.as_ref().and_then(|apps| apps.first());
+            let mut detail = Map::new();
+            if let Some(app) = app {
+                detail.insert(
+                    "app".into(),
+                    json!({"id": app.id, "name": app.name, "pid": app.pid}),
+                );
+            }
+            if wait {
+                summary(ctx, &response, detail)
+            } else {
+                Value::Object(detail)
+            }
+        }
+        "ui_find" => {
+            let tree = tree(env, step, ctx)?;
+            let max_nodes = int(step, "max_nodes")
+                .map(|nodes| nodes.clamp(1, 20_000) as usize)
+                .unwrap_or(atspi::DEFAULT_FIND_NODES);
+            tree.find(
+                &Selector::from_step(step),
+                depth(step, atspi::DEFAULT_FIND_DEPTH),
+                max_nodes,
+            )?
+        }
+        "ui_invoke" | "ui_press" => tree(env, step, ctx)?.invoke(
+            &Selector::from_step(step),
+            depth(step, atspi::DEFAULT_FIND_DEPTH),
+            text(step, "action_name"),
+        )?,
+        "ui_read" => tree(env, step, ctx)?.read(
+            &Selector::from_step(step),
+            depth(step, atspi::DEFAULT_FIND_DEPTH),
+        )?,
+        "ui_focus" => tree(env, step, ctx)?.focus(
+            &Selector::from_step(step),
+            depth(step, atspi::DEFAULT_FIND_DEPTH),
+        )?,
+        "ui_set_value" => {
+            let value = match step.get("value") {
+                Some(Value::String(value)) => value.clone(),
+                Some(Value::Number(number)) => number.to_string(),
+                Some(Value::Bool(value)) => value.to_string(),
+                _ => bail!("ui_set_value needs \"value\""),
+            };
+            let tree = tree(env, step, ctx)?;
+            match tree.set_value(
+                &Selector::from_step(step),
+                depth(step, atspi::DEFAULT_FIND_DEPTH),
+                &value,
+            )? {
+                SetValue::Done(detail) => detail,
+                SetValue::NeedsTyping(target) => type_into(env, step, ctx, target, &value)?,
+            }
+        }
+        "ui_wait" => {
+            let timeout = Duration::from_millis(
+                int(step, "timeout_ms").unwrap_or(10_000).clamp(0, 120_000) as u64,
+            );
+            let started = Instant::now();
+            let selector = Selector::from_step(step);
+            if selector.is_empty() {
+                bail!("ui_wait needs name, name_contains, role or automation_id");
+            }
+            loop {
+                if let Ok(tree) = tree(env, step, ctx) {
+                    if let Ok(found) = tree.find(
+                        &selector,
+                        depth(step, atspi::DEFAULT_FIND_DEPTH),
+                        atspi::DEFAULT_FIND_NODES,
+                    ) {
+                        if found["matches"]
+                            .as_array()
+                            .is_some_and(|matches| matches.len() > selector.index)
+                        {
+                            break json!({"appeared": true, "ms": started.elapsed().as_millis() as u64});
+                        }
+                    }
+                }
+                if started.elapsed() > timeout {
+                    bail!("element did not appear within {} ms", timeout.as_millis());
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        "screenshot" => {
+            let target = Target::of(step);
+            let response = if target.is_empty() {
+                checked(workspace::screenshot(id, None))?
+            } else {
+                checked(workspace::screenshot_window(
+                    id,
+                    target.window_id,
+                    target.title_contains,
+                    target.class_contains,
+                    target.pid,
+                    target.app_id,
+                    None,
+                    None,
+                ))?
+            };
+            let shot = response
+                .screenshot
+                .ok_or_else(|| anyhow!("the workspace returned no screenshot"))?;
+            let detail = json!({"path": shot.path, "width": shot.width, "height": shot.height});
+            ctx.shots.push(shot);
+            detail
+        }
+        other => bail!(
+            "unknown action {other:?}; actions: {}",
+            STEP_ACTIONS.join(", ")
+        ),
+    };
+    Ok(out)
+}
+
+/// The accessibility tree of the step's window, for workspace_ui_tree.
+pub fn ui_tree(
+    env: &Env<'_>,
+    step: &Value,
+    max_depth: usize,
+    max_nodes: usize,
+    interactive_only: bool,
+) -> Result<Value> {
+    let mut ctx = Ctx::default();
+    tree(env, step, &mut ctx)?.tree(max_depth, max_nodes, interactive_only)
+}
+
+/// Run a step and log it to the workspace event log as a "step" event, so a
+/// run that worked can be saved as a recipe. Screenshots are not logged.
+pub fn run_logged(env: &Env<'_>, index: usize, step: &Value, ctx: &mut Ctx) -> Result<Value> {
+    let started = Instant::now();
+    let result = run(env, step, ctx);
+    let action = text(step, "action").unwrap_or("").to_ascii_lowercase();
+    if action != "screenshot" && step.is_object() && text(step, "action").is_some() {
+        let mut detail = json!({
+            "ok": result.is_ok(),
+            "ms": started.elapsed().as_millis() as u64,
+            "index": index,
+            "step": step,
+        });
+        if env.recordable {
+            detail["recordable"] = json!(true);
+        }
+        if let Err(error) = &result {
+            detail["error"] = json!(format!("{error:#}"));
+        }
+        let _ = workspace::record_workspace_event(env.id, "step", detail);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_chords_use_xdotool_names() {
+        assert_eq!(
+            key_chord(&json!({"key": "s", "modifiers": "ctrl"})).unwrap(),
+            "ctrl+s"
+        );
+        assert_eq!(key_chord(&json!({"key": "enter"})).unwrap(), "Return");
+        assert_eq!(
+            key_chord(&json!({"key": "T", "modifiers": ["Control", "shift"]})).unwrap(),
+            "ctrl+shift+T"
+        );
+        assert_eq!(key_chord(&json!({"key": "ctrl+l"})).unwrap(), "ctrl+l");
+        assert_eq!(
+            key_chord(&json!({"key": "f5", "modifiers": "cmd"})).unwrap(),
+            "super+F5"
+        );
+        assert_eq!(key_chord(&json!({"key": "pagedown"})).unwrap(), "Next");
+        assert!(key_chord(&json!({"key": "a", "modifiers": "hyper"})).is_err());
+        assert!(key_chord(&json!({})).is_err());
+    }
+
+    #[test]
+    fn targets_read_window_objects_and_step_keys() {
+        let target = Target::of(&json!({"window": {"title_contains": "Editor"}, "app": "notes"}));
+        assert_eq!(target.title_contains.as_deref(), Some("Editor"));
+        assert_eq!(target.app_id.as_deref(), Some("notes"));
+        let target = Target::of(&json!({"window_id": 4194307}));
+        assert_eq!(target.window_id.as_deref(), Some("4194307"));
+        assert!(Target::of(&json!({"title_contains": ""})).is_empty());
+    }
+
+    #[test]
+    fn scroll_reads_direction_or_wheel_clicks() {
+        let (direction, amount) = scroll_direction(&json!({"clicks": -5})).unwrap();
+        assert!(matches!(direction, ScrollDirection::Down));
+        assert_eq!(amount, 5);
+        let (direction, amount) =
+            scroll_direction(&json!({"direction": "up", "amount": 2})).unwrap();
+        assert!(matches!(direction, ScrollDirection::Up));
+        assert_eq!(amount, 2);
+    }
+
+    #[test]
+    fn launch_steps_accept_program_and_args() {
+        let spec = launch_spec(
+            &json!({"command": "gnome-text-editor", "args": ["--new-window"], "name": "editor"}),
+        )
+        .unwrap();
+        assert_eq!(spec.command, vec!["gnome-text-editor", "--new-window"]);
+        assert_eq!(spec.name.as_deref(), Some("editor"));
+        let spec = launch_spec(&json!({"command": ["xterm", "-e", "true"]})).unwrap();
+        assert_eq!(spec.command.len(), 3);
+        assert!(launch_spec(&json!({"command": ""})).is_err());
+    }
+}

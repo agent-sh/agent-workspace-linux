@@ -4021,6 +4021,7 @@ fn validate_external_event_kind(kind: &str) -> Result<()> {
             | "browser_navigate"
             | "browser_click"
             | "terminal_input"
+            | "step"
     ) {
         Ok(())
     } else {
@@ -4049,6 +4050,9 @@ fn metadata_only_browser_event_detail(
     detail: serde_json::Value,
 ) -> Result<serde_json::Value> {
     validate_external_event_kind(kind)?;
+    if kind == "step" {
+        return step_event_detail(detail);
+    }
     let fields = match kind {
         "browser_snapshot" => &[
             "app_id",
@@ -4126,6 +4130,61 @@ fn metadata_only_browser_event_detail(
         _ => {}
     }
     Ok(serde_json::Value::Object(sanitized))
+}
+
+/// Step fields that carry text the agent typed, pasted or set.
+const STEP_TEXT_FIELDS: &[&str] = &["text", "value", "keys"];
+const MAX_STEP_EVENT_BYTES: usize = 16 * 1024;
+
+/// A batch or recipe step for the event log, so a run that worked can be
+/// saved as a recipe. Typed, pasted and set text is omitted unless the batch
+/// was marked recordable; then the step is stored as given.
+fn step_event_detail(detail: serde_json::Value) -> Result<serde_json::Value> {
+    let Some(step) = detail.get("step").and_then(serde_json::Value::as_object) else {
+        bail!("step event needs a step object");
+    };
+    if !step.get("action").is_some_and(serde_json::Value::is_string) {
+        bail!("step event needs a step action");
+    }
+    let recordable = detail.get("recordable") == Some(&serde_json::Value::Bool(true));
+    let mut step = step.clone();
+    let mut omitted = Vec::new();
+    if !recordable {
+        for field in STEP_TEXT_FIELDS {
+            if step.remove(*field).is_some() {
+                omitted.push(serde_json::Value::String((*field).to_string()));
+            }
+        }
+    }
+    let mut sanitized = serde_json::Map::new();
+    for field in ["ok", "ms", "index", "error", "recordable"] {
+        copy_event_metadata_field(&detail, &mut sanitized, field);
+    }
+    if let Some(serde_json::Value::String(error)) = sanitized.get_mut("error") {
+        if error.len() > 2000 {
+            let mut end = 2000;
+            while !error.is_char_boundary(end) {
+                end -= 1;
+            }
+            error.truncate(end);
+        }
+    }
+    sanitized.insert("step".to_string(), serde_json::Value::Object(step));
+    if !omitted.is_empty() {
+        sanitized.insert(
+            "raw_text_omitted".to_string(),
+            serde_json::Value::Bool(true),
+        );
+        sanitized.insert(
+            "omitted_fields".to_string(),
+            serde_json::Value::Array(omitted),
+        );
+    }
+    let sanitized = serde_json::Value::Object(sanitized);
+    if serde_json::to_vec(&sanitized)?.len() > MAX_STEP_EVENT_BYTES {
+        bail!("step event is larger than {MAX_STEP_EVENT_BYTES} bytes");
+    }
+    Ok(sanitized)
 }
 
 fn read_event_log(
@@ -10057,6 +10116,43 @@ mod tests {
         assert!(error
             .to_string()
             .contains("external workspace event kind \"type_text\" is not allowed"));
+    }
+
+    #[test]
+    fn step_events_omit_typed_text_unless_recordable() {
+        let step =
+            serde_json::json!({"action": "type", "text": "secret", "title_contains": "Editor"});
+        let detail = metadata_only_browser_event_detail(
+            "step",
+            serde_json::json!({"ok": true, "ms": 12, "index": 0, "step": step.clone()}),
+        )
+        .expect("step event sanitizes");
+        assert_eq!(detail["step"]["action"], "type");
+        assert_eq!(detail["step"]["title_contains"], "Editor");
+        assert!(detail["step"].get("text").is_none());
+        assert_eq!(detail["raw_text_omitted"], true);
+        assert_eq!(detail["omitted_fields"], serde_json::json!(["text"]));
+
+        let detail = metadata_only_browser_event_detail(
+            "step",
+            serde_json::json!({"ok": true, "recordable": true, "step": step}),
+        )
+        .expect("recordable step event keeps text");
+        assert_eq!(detail["step"]["text"], "secret");
+        assert!(detail.get("raw_text_omitted").is_none());
+
+        let detail = metadata_only_browser_event_detail(
+            "step",
+            serde_json::json!({"ok": true, "recordable": "yes", "step": {"action": "keys", "keys": "pw"}}),
+        )
+        .expect("non-boolean recordable is not recordable");
+        assert!(detail["step"].get("keys").is_none());
+
+        assert!(metadata_only_browser_event_detail(
+            "step",
+            serde_json::json!({"ok": true, "step": {"text": "no action"}}),
+        )
+        .is_err());
     }
 
     fn daemon_state_for_test(name: &str) -> DaemonState {
