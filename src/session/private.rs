@@ -72,10 +72,6 @@ impl PrivateSession {
         configure: impl Fn(&mut Command),
         extra_policy: &str,
     ) -> Result<Self> {
-        let address_file = runtime.join("atspi-address");
-        if address_file.exists() {
-            fs::remove_file(&address_file)?;
-        }
         let mut session = Self {
             compositor: None,
             bus: None,
@@ -93,39 +89,9 @@ impl PrivateSession {
             &configure,
         )?);
         session.user_services = user_services(runtime);
-        let registry =
-            Path::new("/usr/share/dbus-1/accessibility-services/org.a11y.atspi.Registry.service");
-        if registry.is_file() {
-            fs::create_dir_all(runtime.join("at-spi"))?;
-            let address = socket_address(&runtime.join("at-spi/bus"));
-            session.accessibility_bus = Some(start_private_bus(
-                runtime,
-                "accessibility",
-                &address,
-                &[registry],
-                "",
-                &configure,
-            )?);
-            session.accessibility_services.push(
-                zbus::blocking::connection::Builder::address(bus_address(runtime).as_str())?
-                    .method_timeout(Duration::from_secs(5))
-                    .name("org.a11y.Bus")?
-                    .serve_at(
-                        "/org/a11y/bus",
-                        AccessibilityBus {
-                            address: address.clone(),
-                        },
-                    )?
-                    .serve_at(
-                        "/org/a11y/bus",
-                        AccessibilityStatus {
-                            enabled: true,
-                            screen_reader_enabled: false,
-                        },
-                    )?
-                    .build()?,
-            );
-            fs::write(address_file, address)?;
+        if let Some((bus, service)) = start_accessibility(runtime, &configure)? {
+            session.accessibility_bus = Some(bus);
+            session.accessibility_services.push(service);
         }
         Ok(session)
     }
@@ -227,6 +193,66 @@ impl Drop for PrivateSession {
         self.shutdown();
     }
 }
+/// The workspace's own AT-SPI bus, announced as org.a11y.Bus on the workspace
+/// session bus and published in `atspi-address` for app launches. Returns
+/// None when at-spi2-core is not installed; apps then run without
+/// accessibility. The returned connection serves org.a11y.Bus for as long as
+/// it is kept.
+pub(crate) fn start_accessibility(
+    runtime: &Path,
+    configure: &impl Fn(&mut Command),
+) -> Result<Option<(Child, zbus::blocking::Connection)>> {
+    let address_file = runtime.join("atspi-address");
+    if address_file.exists() {
+        fs::remove_file(&address_file)?;
+    }
+    let registry =
+        Path::new("/usr/share/dbus-1/accessibility-services/org.a11y.atspi.Registry.service");
+    if !registry.is_file() {
+        return Ok(None);
+    }
+    fs::create_dir_all(runtime.join("at-spi"))?;
+    let address = socket_address(&runtime.join("at-spi/bus"));
+    let mut bus = start_private_bus(
+        runtime,
+        "accessibility",
+        &address,
+        &[registry],
+        "",
+        configure,
+    )?;
+    let service = zbus::blocking::connection::Builder::address(bus_address(runtime).as_str())
+        .and_then(|builder| {
+            builder
+                .method_timeout(Duration::from_secs(5))
+                .name("org.a11y.Bus")?
+                .serve_at(
+                    "/org/a11y/bus",
+                    AccessibilityBus {
+                        address: address.clone(),
+                    },
+                )?
+                .serve_at(
+                    "/org/a11y/bus",
+                    AccessibilityStatus {
+                        enabled: true,
+                        screen_reader_enabled: false,
+                    },
+                )?
+                .build()
+        });
+    let service = match service {
+        Ok(service) => service,
+        Err(error) => {
+            let _ = bus.kill();
+            let _ = bus.wait();
+            return Err(error.into());
+        }
+    };
+    fs::write(address_file, address)?;
+    Ok(Some((bus, service)))
+}
+
 /// A workspace session bus on its own, for backends without a private session.
 pub(crate) fn start_session_bus(runtime: &Path, configure: impl Fn(&mut Command)) -> Result<Child> {
     start_private_bus(
