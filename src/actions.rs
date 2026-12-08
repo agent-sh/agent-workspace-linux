@@ -70,7 +70,7 @@ pub struct Ctx {
     status: Option<WorkspaceStatus>,
     /// Windows that steps of this batch named by session ids, so a step
     /// after the window closed (wait_window_gone) is still logged with it.
-    named_windows: Vec<WorkspaceWindow>,
+    named_windows: Vec<(WorkspaceWindow, Vec<(&'static str, String)>)>,
 }
 
 impl Ctx {
@@ -1222,35 +1222,157 @@ pub fn ui_tree(
     tree(env, step, &mut ctx)?.tree(max_depth, max_nodes, interactive_only)
 }
 
-/// A step that named its window only by session ids (window_id, pid,
-/// generated app id) is logged with the window's class too, so a recipe
-/// saved from the log still targets that window, and its coordinates stay
-/// window-relative, in a new workspace.
-fn add_lasting_target(step: &mut Value, window: Option<&WorkspaceWindow>) {
-    let Some(window) = window else {
-        return;
+/// Title text that lasts: the parts of a window title split at " - ", " | "
+/// and similar, with unsaved markers (*, •, ●), trailing counters ("(2)",
+/// " 3"), state words such as "(Draft)" and parenthesized paths trimmed
+/// from their ends. Path parts are dropped. Each part stays a substring of
+/// the title, so title_contains still matches it. Longest first.
+pub(crate) fn stable_title_parts(title: &str) -> Vec<String> {
+    const SEPARATORS: &[&str] = &[" - ", " — ", " – ", " | ", " · ", " : "];
+    const MARKERS: &[char] = &['*', '•', '●', '◦', '○', '✱', '+'];
+    const STATE_WORDS: &[&str] = &[
+        "draft",
+        "modified",
+        "unsaved",
+        "read-only",
+        "read only",
+        "not responding",
+        "edited",
+    ];
+    let mut parts = vec![title.to_string()];
+    for separator in SEPARATORS {
+        parts = parts
+            .iter()
+            .flat_map(|part| {
+                part.split(separator)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+    }
+    let looks_like_path = |text: &str| {
+        let text = text.trim();
+        text.starts_with('/')
+            || text.starts_with('~')
+            || text.contains(":\\")
+            || text.matches('/').count() >= 2
     };
-    let (key, value) = match window
+    let volatile_group = |inner: &str| {
+        let inner = inner.trim();
+        inner.is_empty()
+            || inner.chars().all(|character| character.is_ascii_digit())
+            || inner.contains('/')
+            || inner.contains('\\')
+            || inner.starts_with('~')
+            || STATE_WORDS.contains(&inner.to_lowercase().as_str())
+    };
+    let mut out: Vec<String> = Vec::new();
+    for part in parts {
+        let mut text = part.trim().to_string();
+        loop {
+            let before = text.clone();
+            text = text
+                .trim_matches(|character: char| {
+                    character.is_whitespace() || MARKERS.contains(&character)
+                })
+                .to_string();
+            for (open, close) in [('(', ')'), ('[', ']')] {
+                if text.ends_with(close) {
+                    if let Some(start) = text.rfind(open) {
+                        if volatile_group(&text[start + 1..text.len() - 1]) {
+                            text.truncate(start);
+                        }
+                    }
+                }
+            }
+            // A trailing counter: "Untitled Document 2".
+            if let Some((head, tail)) = text.rsplit_once(' ') {
+                if !tail.is_empty() && tail.chars().all(|character| character.is_ascii_digit()) {
+                    text = head.to_string();
+                }
+            }
+            if text == before {
+                break;
+            }
+        }
+        if text.chars().count() >= 3
+            && text.chars().any(char::is_alphabetic)
+            && !looks_like_path(&text)
+            && title.contains(&text)
+            && !out.contains(&text)
+        {
+            out.push(text);
+        }
+    }
+    out.sort_by_key(|part| std::cmp::Reverse(part.chars().count()));
+    out
+}
+
+fn contains_folded(haystack: &str, needle: &str) -> bool {
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// The lasting target for a window named by session ids: its class, plus
+/// the stable part of its title when class and that part pick out this one
+/// window among the workspace's windows. Class only when no stable part
+/// does; title only when the window has no class.
+fn lasting_target_fields(
+    window: &WorkspaceWindow,
+    all: &[WorkspaceWindow],
+) -> Vec<(&'static str, String)> {
+    let class = window
         .wm_class
         .clone()
         .or_else(|| window.wm_instance.clone())
-        .filter(|class| !class.is_empty())
-    {
-        Some(class) => ("class_contains", class),
-        None if !window.title.is_empty() => ("title_contains", window.title.clone()),
-        None => return,
+        .filter(|class| !class.is_empty());
+    let same_class = |other: &WorkspaceWindow| match &class {
+        Some(class) => [&other.wm_class, &other.wm_instance].iter().any(|value| {
+            value
+                .as_deref()
+                .is_some_and(|value| contains_folded(value, class))
+        }),
+        None => true,
     };
-    match step.get_mut("window").and_then(Value::as_object_mut) {
-        Some(object) => {
-            object.insert(key.to_string(), json!(value));
+    let unique_title = stable_title_parts(&window.title).into_iter().find(|part| {
+        let matching: Vec<&WorkspaceWindow> = all
+            .iter()
+            .filter(|other| same_class(other) && contains_folded(&other.title, part))
+            .collect();
+        matching.len() == 1 && matching[0].id == window.id
+    });
+    match (class, unique_title) {
+        (Some(class), Some(title)) => vec![("class_contains", class), ("title_contains", title)],
+        (Some(class), None) => vec![("class_contains", class)],
+        (None, Some(title)) => vec![("title_contains", title)],
+        (None, None) if !window.title.is_empty() => vec![("title_contains", window.title.clone())],
+        (None, None) => Vec::new(),
+    }
+}
+
+/// A step that named its window only by session ids (window_id, pid,
+/// generated app id) is logged with a lasting target too (class, and a
+/// stable title part when that tells the window apart), so a recipe saved
+/// from the log still targets that window, and its coordinates stay
+/// window-relative, in a new workspace.
+fn add_lasting_target(step: &mut Value, fields: &[(&'static str, String)]) {
+    for (key, value) in fields {
+        match step.get_mut("window").and_then(Value::as_object_mut) {
+            Some(object) => {
+                object.insert((*key).to_string(), json!(value));
+            }
+            None => step[*key] = json!(value),
         }
-        None => step[key] = json!(value),
     }
 }
 
 /// The window a step names only by session ids, found by those ids in this
-/// workspace, hidden windows included. Not the previous step's window.
-fn session_named_window(env: &Env<'_>, step: &Value, ctx: &mut Ctx) -> Option<WorkspaceWindow> {
+/// workspace, hidden windows included, with its lasting target worked out
+/// while the window still exists. Not the previous step's window.
+fn session_named_window(
+    env: &Env<'_>,
+    step: &Value,
+    ctx: &mut Ctx,
+) -> Option<Vec<(&'static str, String)>> {
     if !crate::recipes::session_only_target(step) {
         return None;
     }
@@ -1263,6 +1385,12 @@ fn session_named_window(env: &Env<'_>, step: &Value, ctx: &mut Ctx) -> Option<Wo
                 .as_ref()
                 .is_none_or(|app| window.app_id.as_ref() == Some(app))
     };
+    let all = checked(workspace::list_windows(
+        env.id, true, None, None, None, None,
+    ))
+    .ok()
+    .and_then(|response| response.windows)
+    .unwrap_or_default();
     let live = checked(workspace::list_windows(
         env.id,
         true,
@@ -1280,15 +1408,16 @@ fn session_named_window(env: &Env<'_>, step: &Value, ctx: &mut Ctx) -> Option<Wo
             .find(|window| target.window_id.as_ref().is_none_or(|id| &window.id == id))
     });
     if let Some(window) = live {
-        ctx.named_windows.retain(|seen| seen.id != window.id);
-        ctx.named_windows.push(window.clone());
-        return Some(window);
+        let fields = lasting_target_fields(&window, &all);
+        ctx.named_windows.retain(|(seen, _)| seen.id != window.id);
+        ctx.named_windows.push((window, fields.clone()));
+        return Some(fields);
     }
     ctx.named_windows
         .iter()
         .rev()
-        .find(|window| matches(window))
-        .cloned()
+        .find(|(window, _)| matches(window))
+        .map(|(_, fields)| fields.clone())
 }
 
 /// Run a step and log it to the workspace event log as a "step" event, so a
@@ -1305,7 +1434,7 @@ pub fn run_logged(env: &Env<'_>, index: usize, step: &Value, ctx: &mut Ctx) -> R
         if result.is_ok() {
             // A window that appears during the step (wait_window) is found after it.
             let named = named_before.or_else(|| session_named_window(env, step, ctx));
-            add_lasting_target(&mut logged, named.as_ref());
+            add_lasting_target(&mut logged, &named.unwrap_or_default());
         }
         let mut detail = json!({
             "ok": result.is_ok(),
@@ -1327,6 +1456,75 @@ pub fn run_logged(env: &Env<'_>, index: usize, step: &Value, ctx: &mut Ctx) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_title_parts_drop_volatile_bits() {
+        assert_eq!(
+            stable_title_parts("*report.txt (~/docs) - Writer"),
+            vec!["report.txt", "Writer"]
+        );
+        assert_eq!(
+            stable_title_parts("New Document (Draft) - Text Editor"),
+            vec!["New Document", "Text Editor"]
+        );
+        assert_eq!(stable_title_parts("● budget.ods [2]"), vec!["budget.ods"]);
+        assert_eq!(
+            stable_title_parts("Untitled Document 3"),
+            vec!["Untitled Document"]
+        );
+        assert!(stable_title_parts("/home/me/projects/x").is_empty());
+        assert!(stable_title_parts("42").is_empty());
+        for title in ["*report.txt (~/docs) - Writer", "● budget.ods [2]"] {
+            for part in stable_title_parts(title) {
+                assert!(title.contains(&part), "{part:?} is not in {title:?}");
+            }
+        }
+    }
+
+    fn window(id: &str, title: &str, class: Option<&str>) -> WorkspaceWindow {
+        WorkspaceWindow {
+            id: id.to_string(),
+            title: title.to_string(),
+            wm_class: class.map(str::to_string),
+            wm_instance: None,
+            pid: None,
+            app_id: None,
+            visible: true,
+            geometry: workspace::WindowGeometry {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+                screen: None,
+            },
+        }
+    }
+
+    #[test]
+    fn lasting_targets_tell_same_class_windows_apart() {
+        let a = window("1", "*report.txt (~/docs) - Writer", Some("Writer"));
+        let b = window("2", "budget.txt (~/docs) - Writer", Some("Writer"));
+        let other = window("3", "budget.txt - Viewer", Some("Viewer"));
+        let all = vec![a.clone(), b.clone(), other];
+        assert_eq!(
+            lasting_target_fields(&b, &all),
+            vec![
+                ("class_contains", "Writer".to_string()),
+                ("title_contains", "budget.txt".to_string())
+            ]
+        );
+        assert_eq!(
+            lasting_target_fields(&a, &all)[1],
+            ("title_contains", "report.txt".to_string())
+        );
+        // Same stable title in both windows: the class alone.
+        let c = window("4", "report.txt (~/old) - Writer", Some("Writer"));
+        let all = vec![a.clone(), c];
+        assert_eq!(
+            lasting_target_fields(&a, &all),
+            vec![("class_contains", "Writer".to_string())]
+        );
+    }
 
     #[test]
     fn key_chords_use_xdotool_names() {
