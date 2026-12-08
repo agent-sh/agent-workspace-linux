@@ -33,7 +33,7 @@ pub struct GuardrailRule {
 
 pub fn guardrail_summary() -> GuardrailSummary {
     GuardrailSummary {
-        version: 16,
+        version: 17,
         agent_rules: vec![
             agent_rule(
                 "workspace_start",
@@ -69,6 +69,13 @@ pub fn guardrail_summary() -> GuardrailSummary {
                 "checkout, purchase, payment, order submission, and account changes stay blocked until separately approved",
                 "separate real-world action approval for checkout/account/payment changes",
                 "target_id from workspace_browser_targets when multiple pages exist",
+            ),
+            agent_rule(
+                "workspace_browser_type",
+                "typing into workspace browser fields is allowed only while live control is active; the event log keeps the text length only",
+                "submit=true on checkout, payment, order, message or account forms stays blocked until separately approved",
+                "separate real-world action approval before submitting such forms",
+                "selector from workspace_browser_snapshot; recordable=true only for text that may be stored",
             ),
             agent_rule(
                 "workspace_batch/recipe_run/workspace_ui_invoke/workspace_ui_set_value",

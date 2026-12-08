@@ -91,7 +91,7 @@ Always orient before mutating.
 | Act | `workspace_batch`, `workspace_launch_app`, `workspace_run_app`, `workspace_click`, `workspace_type_text`, `workspace_key`, `workspace_paste_text`, `workspace_focus_window`, `workspace_close_window` |
 | Accessibility | `workspace_ui_tree`, `workspace_ui_find`, `workspace_ui_read`, `workspace_ui_invoke`, `workspace_ui_set_value` |
 | Recipes | `recipe_list`, `recipe_get`, `recipe_run`, `recipe_save`, `recipe_delete` |
-| Browser | `workspace_open_browser`, `workspace_browser_targets`, `workspace_browser_snapshot`, `workspace_browser_navigate`, `workspace_browser_search_results`, `workspace_browser_click` |
+| Browser | `workspace_open_browser`, `workspace_browser_targets`, `workspace_browser_snapshot`, `workspace_browser_navigate`, `workspace_browser_search_results`, `workspace_browser_click`, `workspace_browser_type`, `workspace_browser_screenshot` |
 | Viewer/control | `mcp_control_state`, `mcp_control_update`, `workspace_open_viewer`, `workspace_list_viewers`, `workspace_close_viewer` |
 | Teardown | `workspace_stop`, `workspace_kill_app`, `workspace_cleanup_stale` |
 
@@ -198,6 +198,16 @@ If you attach your own CDP/WebSocket client to that endpoint, omit the `Origin`
 header (e.g. `websocket-client`'s `suppress_origin=True`). The DevTools port is
 ephemeral, so Chrome's origin allow-list cannot be pre-seeded and an `Origin`-
 bearing handshake is rejected with `403 Forbidden`.
+
+`workspace_browser_snapshot` lists the page's fields and buttons with a unique
+CSS selector each: type into one with `workspace_browser_type` (`clear`,
+`submit`), click it with `workspace_browser_click`, and look at the page with
+`workspace_browser_screenshot` (`full_page` for the whole page). Without
+`target_id`, `title_contains` or `url_contains`, browser tools act on the page
+used or opened last. Batches take the same as steps: open_browser,
+browser_navigate, browser_click, browser_type, browser_snapshot and
+browser_screenshot. Typed text stays out of the event log unless
+`recordable=true`. Ask before submitting orders, messages or account changes.
 
 After `workspace_browser_navigate` or `workspace_browser_click`, read
 `page.url` / `page.title` for post-action state. `target.*` is refreshed to match,

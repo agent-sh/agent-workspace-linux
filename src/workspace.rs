@@ -4021,6 +4021,8 @@ fn validate_external_event_kind(kind: &str) -> Result<()> {
             | "browser_navigate"
             | "browser_click"
             | "terminal_input"
+            | "browser_type"
+            | "browser_screenshot"
             | "step"
     ) {
         Ok(())
@@ -4094,6 +4096,26 @@ fn metadata_only_browser_event_detail(
             "title",
             "current_url",
         ][..],
+        "browser_type" => &[
+            "app_id",
+            "target_id",
+            "match_kind",
+            "selector",
+            "tag_name",
+            "text_chars",
+            "submitted",
+            "title",
+            "current_url",
+        ][..],
+        "browser_screenshot" => &[
+            "app_id",
+            "target_id",
+            "width",
+            "height",
+            "full_page",
+            "title",
+            "url",
+        ][..],
         "terminal_input" => &[
             "terminal_id",
             "target",
@@ -4121,7 +4143,7 @@ fn metadata_only_browser_event_detail(
                 serde_json::Value::Bool(true),
             );
         }
-        "terminal_input" => {
+        "terminal_input" | "browser_type" => {
             sanitized.insert(
                 "raw_text_omitted".to_string(),
                 serde_json::Value::Bool(true),
@@ -4150,8 +4172,17 @@ fn step_event_detail(detail: serde_json::Value) -> Result<serde_json::Value> {
     let mut step = step.clone();
     let mut omitted = Vec::new();
     let mut omitted_text = Vec::new();
+    // A browser_click step's text is the visible page text it clicks, not
+    // text the agent typed; it stays, as in the browser_click event.
+    let clicks_by_text = step
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|action| action.eq_ignore_ascii_case("browser_click"));
     if !recordable {
-        for field in STEP_TEXT_FIELDS {
+        for field in STEP_TEXT_FIELDS
+            .iter()
+            .filter(|field| !(clicks_by_text && **field == "text"))
+        {
             if let Some(value) = step.remove(*field) {
                 omitted.push(serde_json::Value::String((*field).to_string()));
                 match value {
@@ -10180,6 +10211,20 @@ mod tests {
         .expect("failed step event sanitizes");
         let error = detail["error"].as_str().unwrap();
         assert!(!error.contains("hunter2"), "{error}");
+
+        let detail = metadata_only_browser_event_detail(
+            "step",
+            serde_json::json!({"ok": true, "step": {"action": "browser_click", "text": "Add to cart"}}),
+        )
+        .expect("browser click step sanitizes");
+        assert_eq!(detail["step"]["text"], "Add to cart");
+        let detail = metadata_only_browser_event_detail(
+            "step",
+            serde_json::json!({"ok": true, "step": {"action": "browser_type", "selector": "#q", "text": "secret"}}),
+        )
+        .expect("browser type step sanitizes");
+        assert!(detail["step"].get("text").is_none());
+        assert_eq!(detail["step"]["selector"], "#q");
         assert!(error.contains("[omitted]"), "{error}");
     }
 

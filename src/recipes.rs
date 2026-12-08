@@ -418,7 +418,8 @@ pub fn portable(step: &Value) -> (Value, bool) {
     let mut object = object.clone();
     let mut stripped = false;
     let mut strip = |map: &mut Map<String, Value>| {
-        for key in ["window_id", "pid"] {
+        // A browser page's target_id lives as long as the page.
+        for key in ["window_id", "pid", "target_id"] {
             stripped |= map.remove(key).is_some();
         }
         for key in ["app_id", "app"] {
@@ -682,6 +683,14 @@ mod tests {
         );
         assert!(stripped);
         assert_eq!(step, json!({"action": "key", "key": "Return"}));
+        let (step, stripped) = portable(
+            &json!({"action": "browser_type", "target_id": "ABC", "selector": "#q", "text": "{{query}}"}),
+        );
+        assert!(stripped);
+        assert_eq!(
+            step,
+            json!({"action": "browser_type", "selector": "#q", "text": "{{query}}"})
+        );
         let (_, stripped) = portable(&json!({"action": "wait", "ms": 5}));
         assert!(!stripped);
     }

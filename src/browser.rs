@@ -407,6 +407,30 @@ pub struct BrowserPageSnapshot {
     pub headings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<BrowserPageLink>,
+    /// Form fields and buttons, each with a CSS selector that matches it
+    /// and only it, for workspace_browser_type and workspace_browser_click.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<BrowserPageInput>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct BrowserPageInput {
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "type")]
+    pub input_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub label: String,
+    /// Current value; "(set)" for a filled password field.
+    #[serde(default)]
+    pub value: String,
+    /// Unique selector, or null when none could be built.
+    #[serde(default)]
+    pub selector: Option<String>,
+    #[serde(default)]
+    pub focused: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -609,6 +633,13 @@ pub fn workspace_open_browser(
         Some(app.id.clone()),
         targets.browser_target_ids.clone(),
     ));
+    // Later browser tools without a target act on the page just opened.
+    if let (Some(first), Ok(status)) = (
+        targets.browser_target_ids.first(),
+        workspace::status_workspace(id),
+    ) {
+        remember_browser_target(&status.runtime_dir, first);
+    }
     let mut warnings = Vec::new();
     warnings.extend(targets.warnings.clone());
     Ok(WorkspaceBrowserOpen {
@@ -1105,6 +1136,521 @@ pub(crate) fn workspace_browser_click_from_status(
     })
 }
 
+/// Where workspace_browser_type puts its text: a CSS selector, a viewport
+/// point, or the element that has focus.
+#[derive(Debug, Clone, Default)]
+pub struct BrowserTypeRequest {
+    pub selector: Option<String>,
+    pub viewport_x: Option<i32>,
+    pub viewport_y: Option<i32>,
+    pub text: String,
+    pub clear: bool,
+    pub submit: bool,
+    pub wait_ms: Option<u64>,
+    pub snapshot: Option<bool>,
+    pub max_text_chars: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct BrowserTypeResult {
+    /// selector, viewport or focused.
+    pub match_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    pub tag_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_type: Option<String>,
+    pub text_chars: usize,
+    /// cdp_insert_text, or dom_value when the page ignored inserted text.
+    pub method: String,
+    /// Characters in the field after typing (passwords report only this).
+    pub value_chars: usize,
+    pub submitted: bool,
+    pub navigated: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct WorkspaceBrowserType {
+    pub ok: bool,
+    pub message: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<BrowserTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<BrowserTypeResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<BrowserPageSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct WorkspaceBrowserScreenshot {
+    pub ok: bool,
+    pub message: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<BrowserTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_target_id: Option<String>,
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    /// Image pixels per page CSS pixel; divide image coordinates by it for
+    /// workspace_browser_click viewport_x/viewport_y.
+    pub scale: f64,
+    pub full_page: bool,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// One DevTools connection to a page, for steps that need several calls.
+struct PageSession {
+    socket: DevToolsWebSocket,
+    timeout: Duration,
+}
+
+impl PageSession {
+    fn open(target: &BrowserTarget, timeout: Duration) -> Result<Self> {
+        let url = target
+            .web_socket_debugger_url
+            .as_deref()
+            .context("browser target did not expose webSocketDebuggerUrl")?;
+        Ok(Self {
+            socket: DevToolsWebSocket::connect(url, timeout)?,
+            timeout,
+        })
+    }
+
+    fn call(&mut self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+        let response = self.socket.request(method, params, self.timeout)?;
+        if let Some(error) = response.get("error") {
+            bail!("Chrome DevTools {method} failed: {error}");
+        }
+        response
+            .get("result")
+            .cloned()
+            .with_context(|| format!("Chrome DevTools {method} response did not include result"))
+    }
+
+    fn eval(&mut self, expression: &str) -> Result<serde_json::Value> {
+        let result = self.call(
+            "Runtime.evaluate",
+            json!({"expression": expression, "returnByValue": true, "awaitPromise": true}),
+        )?;
+        if let Some(exception) = result.get("exceptionDetails") {
+            let text = exception
+                .get("exception")
+                .and_then(|exception| exception.get("description"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("page script failed");
+            bail!("{}", text.lines().next().unwrap_or(text));
+        }
+        Ok(result
+            .get("result")
+            .and_then(|result| result.get("value"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null))
+    }
+
+    fn time_origin(&mut self) -> f64 {
+        self.eval("performance.timeOrigin")
+            .ok()
+            .and_then(|value| value.as_f64())
+            .unwrap_or(0.0)
+    }
+
+    /// Wait for a new document to finish loading after a navigation.
+    fn wait_new_document(&mut self, origin_before: f64, timeout: Duration) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < timeout {
+            if let Ok(value) = self.eval("({o: performance.timeOrigin, s: document.readyState})") {
+                let origin = value["o"].as_f64().unwrap_or(origin_before);
+                if origin != origin_before && value["s"] == "complete" {
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+}
+
+fn type_locate_expression(request: &BrowserTypeRequest) -> String {
+    let selector = json_literal(request.selector.as_deref());
+    let viewport_x = request
+        .viewport_x
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let viewport_y = request
+        .viewport_y
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let clear = request.clear;
+    format!(
+        r#"(() => {{
+  const selector = {selector};
+  const viewportX = {viewport_x};
+  const viewportY = {viewport_y};
+  const visible = (element) => {{
+    if (!element || !(element instanceof Element)) return false;
+    const style = getComputedStyle(element);
+    if (style.visibility === "hidden" || style.display === "none") return false;
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }};
+  let element = null, kind = null;
+  if (selector !== null) {{
+    element = document.querySelector(selector);
+    if (!element) throw new Error("no element matched selector " + selector);
+    if (!visible(element)) throw new Error("element matched selector " + selector + " but is not visible");
+    kind = "selector";
+  }} else if (viewportX !== null && viewportY !== null) {{
+    element = document.elementFromPoint(viewportX, viewportY);
+    if (!element) throw new Error("no element at viewport point " + viewportX + "," + viewportY);
+    kind = "viewport";
+  }} else {{
+    element = document.activeElement;
+    if (!element || element === document.body) throw new Error("nothing has focus on the page; give selector or viewport_x + viewport_y");
+    kind = "focused";
+  }}
+  const editable = (e) => e && (e.isContentEditable || ["INPUT", "TEXTAREA"].includes(e.tagName));
+  if (!editable(element)) {{
+    const inner = element.querySelector && element.querySelector("input:not([type=hidden]),textarea,[contenteditable=''],[contenteditable='true']");
+    if (inner) element = inner;
+  }}
+  if (!editable(element)) throw new Error("the " + element.tagName.toLowerCase() + " element does not take text");
+  if (element.disabled || element.readOnly) throw new Error("the field is disabled or read-only");
+  element.scrollIntoView({{ block: "center", inline: "center" }});
+  element.focus();
+  if ({clear}) {{
+    if ("value" in element) {{
+      element.value = "";
+      element.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    }} else {{
+      document.execCommand("selectAll");
+      document.execCommand("delete");
+    }}
+  }} else if ("value" in element && typeof element.setSelectionRange === "function") {{
+    try {{ element.setSelectionRange(element.value.length, element.value.length); }} catch (_) {{}}
+  }}
+  window.__awTypeTarget = element;
+  return {{
+    match_kind: kind,
+    tag_name: element.tagName.toLowerCase(),
+    input_type: element.type || null,
+    value_chars: String("value" in element ? element.value : element.innerText).length
+  }};
+}})()"#
+    )
+}
+
+const TYPE_VALUE_CHARS: &str = r#"(() => { const e = window.__awTypeTarget; if (!e || !e.isConnected) return -1; return String("value" in e ? e.value : e.innerText).length; })()"#;
+
+/// Type into a page element through DevTools: Input.insertText into the
+/// focused field, with a DOM value fallback for pages that ignore it, then
+/// Enter (and the form's own submit) when asked.
+#[allow(clippy::too_many_arguments)]
+pub fn workspace_browser_type(
+    id: &str,
+    app_id: Option<String>,
+    user_data_dir: Option<PathBuf>,
+    target_id: Option<String>,
+    title_contains: Option<String>,
+    url_contains: Option<String>,
+    request: BrowserTypeRequest,
+    timeout_ms: Option<u64>,
+) -> Result<WorkspaceBrowserType> {
+    if request.text.is_empty() && !request.clear && !request.submit {
+        bail!("browser_type needs text, clear=true or submit=true");
+    }
+    if request.viewport_x.is_some() != request.viewport_y.is_some() {
+        bail!("viewport mode needs both viewport_x and viewport_y");
+    }
+    let status = workspace::status_workspace(id)?;
+    let selected = select_browser_target_from_status(
+        &status,
+        app_id,
+        user_data_dir,
+        target_id,
+        title_contains,
+        url_contains,
+        timeout_ms,
+    )?;
+    let timeout = cdp_timeout(timeout_ms);
+    let mut page = PageSession::open(&selected.target, timeout)?;
+    let found = page.eval(&type_locate_expression(&request))?;
+    let _ = page.call(
+        "Emulation.setFocusEmulationEnabled",
+        json!({"enabled": true}),
+    );
+    let before = page.eval(TYPE_VALUE_CHARS)?.as_i64().unwrap_or(-1);
+    let mut method = "cdp_insert_text";
+    if !request.text.is_empty() {
+        page.call("Input.insertText", json!({"text": request.text}))?;
+        let after = page.eval(TYPE_VALUE_CHARS)?.as_i64().unwrap_or(-1);
+        if after == before {
+            // Set the value the way frameworks expect and fire input/change.
+            page.eval(&format!(
+                r#"(() => {{ const e = window.__awTypeTarget; const t = {}; if ("value" in e) {{ const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e), "value"); const v = e.value + t; d && d.set ? d.set.call(e, v) : (e.value = v); e.dispatchEvent(new Event("input", {{ bubbles: true }})); e.dispatchEvent(new Event("change", {{ bubbles: true }})); }} else {{ document.execCommand("insertText", false, t); }} return true; }})()"#,
+                json_literal(Some(&request.text))
+            ))?;
+            method = "dom_value";
+        }
+    }
+    let value_chars = page.eval(TYPE_VALUE_CHARS)?.as_i64().unwrap_or(-1).max(0) as usize;
+    let mut navigated = false;
+    if request.submit {
+        let origin_before = page.time_origin();
+        for (kind, text) in [("rawKeyDown", None), ("char", Some("\r")), ("keyUp", None)] {
+            let mut event = json!({"type": kind, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13});
+            if let Some(text) = text {
+                event["text"] = json!(text);
+            }
+            page.call("Input.dispatchKeyEvent", event)?;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        if page.time_origin() == origin_before {
+            let _ = page.eval(r#"(() => { const f = window.__awTypeTarget && window.__awTypeTarget.form; if (f) { f.requestSubmit ? f.requestSubmit() : f.submit(); return true; } return false; })()"#);
+        }
+        navigated = page.wait_new_document(origin_before, timeout.min(Duration::from_secs(15)));
+    }
+    if let Some(ms) = request.wait_ms {
+        std::thread::sleep(Duration::from_millis(ms.min(30_000)));
+    }
+    drop(page);
+    let snapshot = if request.snapshot.unwrap_or(request.submit) {
+        Some(read_page_snapshot(
+            &selected.target,
+            request.max_text_chars.unwrap_or(12_000).min(200_000),
+            timeout,
+        )?)
+    } else {
+        None
+    };
+    let mut target = selected.target.clone();
+    let mut warnings = selected.targets.warnings.clone();
+    warnings.extend(selected.warnings.clone());
+    match refresh_target_document(&selected.target, timeout, snapshot.as_ref()) {
+        Ok((title, url)) => {
+            target.title = title;
+            target.url = url;
+        }
+        Err(error) => warnings.push(format!(
+            "could not refresh browser target metadata after typing: {error}"
+        )),
+    }
+    let typed = BrowserTypeResult {
+        match_kind: found["match_kind"]
+            .as_str()
+            .unwrap_or("selector")
+            .to_string(),
+        selector: request.selector.clone(),
+        tag_name: found["tag_name"].as_str().unwrap_or("").to_string(),
+        input_type: found["input_type"].as_str().map(str::to_string),
+        text_chars: request.text.chars().count(),
+        method: method.to_string(),
+        value_chars,
+        submitted: request.submit,
+        navigated,
+    };
+    let response = WorkspaceBrowserType {
+        ok: true,
+        message: "typed into the workspace browser page through Chrome DevTools".to_string(),
+        id: selected.targets.id.clone(),
+        app_id: selected.targets.app_id.clone(),
+        browser_target_id: Some(target.id.clone()),
+        target: Some(target),
+        typed: Some(typed),
+        page: snapshot,
+        warnings,
+    };
+    let mut response = response;
+    if let Some(warning) = record_browser_event(
+        &response.id,
+        "browser_type",
+        browser_type_event_detail(&response),
+    ) {
+        response.warnings.push(warning);
+    }
+    Ok(response)
+}
+
+pub(crate) fn browser_type_event_detail(response: &WorkspaceBrowserType) -> serde_json::Value {
+    json!({
+        "app_id": response.app_id.as_deref(),
+        "target_id": response.browser_target_id.as_deref(),
+        "match_kind": response.typed.as_ref().map(|typed| typed.match_kind.as_str()),
+        "selector": response.typed.as_ref().and_then(|typed| typed.selector.as_deref()),
+        "tag_name": response.typed.as_ref().map(|typed| typed.tag_name.as_str()),
+        "text_chars": response.typed.as_ref().map(|typed| typed.text_chars),
+        "submitted": response.typed.as_ref().map(|typed| typed.submitted),
+        "title": response.target.as_ref().map(|target| target.title.as_str()),
+        "current_url": response.target.as_ref().map(|target| target.url.as_str()),
+    })
+}
+
+/// Capture the page through DevTools (Page.captureScreenshot): the viewport,
+/// or with full_page the whole layout clipped to its content size.
+#[allow(clippy::too_many_arguments)]
+pub fn workspace_browser_screenshot(
+    id: &str,
+    app_id: Option<String>,
+    user_data_dir: Option<PathBuf>,
+    target_id: Option<String>,
+    title_contains: Option<String>,
+    url_contains: Option<String>,
+    full_page: bool,
+    max_width: Option<u32>,
+    timeout_ms: Option<u64>,
+) -> Result<WorkspaceBrowserScreenshot> {
+    let status = workspace::status_workspace(id)?;
+    let selected = select_browser_target_from_status(
+        &status,
+        app_id,
+        user_data_dir,
+        target_id,
+        title_contains,
+        url_contains,
+        timeout_ms,
+    )?;
+    let timeout = cdp_timeout(timeout_ms);
+    let mut page = PageSession::open(&selected.target, timeout)?;
+    let mut params =
+        json!({"format": "png", "captureBeyondViewport": full_page, "fromSurface": true});
+    if full_page {
+        let metrics = page.call("Page.getLayoutMetrics", json!({}))?;
+        let size = metrics
+            .get("cssContentSize")
+            .or_else(|| metrics.get("contentSize"))
+            .cloned()
+            .unwrap_or_default();
+        let width = size["width"].as_f64().unwrap_or(0.0);
+        let height = size["height"].as_f64().unwrap_or(0.0);
+        if width > 0.0 && height > 0.0 {
+            params["clip"] = json!({"x": 0, "y": 0, "width": width.ceil(), "height": height.min(16_384.0).ceil(), "scale": 1});
+        }
+    }
+    let shot = page.call("Page.captureScreenshot", params)?;
+    let title = page
+        .eval("document.title")
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let url = page
+        .eval("location.href")
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let viewport_width = page
+        .eval("innerWidth")
+        .ok()
+        .and_then(|value| value.as_f64())
+        .unwrap_or(0.0);
+    drop(page);
+    let data = shot
+        .get("data")
+        .and_then(serde_json::Value::as_str)
+        .context("Page.captureScreenshot returned no image data")?;
+    let mut png = base64_decode(data).context("Page.captureScreenshot returned invalid base64")?;
+    let mut image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+        .context("Page.captureScreenshot returned an invalid PNG")?;
+    if let Some(max_width) = max_width.filter(|width| *width >= 64) {
+        if image.width() > max_width {
+            let height = ((u64::from(image.height()) * u64::from(max_width))
+                / u64::from(image.width().max(1)))
+            .max(1) as u32;
+            image = image.resize_exact(max_width, height, image::imageops::FilterType::Triangle);
+            let mut out = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut out, image::ImageFormat::Png)?;
+            png = out.into_inner();
+        }
+    }
+    let path = status.runtime_dir.join(format!(
+        "browser-screenshot-{}-{}.png",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0),
+        std::process::id()
+    ));
+    fs::write(&path, &png).with_context(|| format!("write {}", path.display()))?;
+    let scale = if viewport_width > 0.0 {
+        f64::from(image.width()) / viewport_width
+    } else {
+        1.0
+    };
+    let mut warnings = selected.targets.warnings.clone();
+    warnings.extend(selected.warnings.clone());
+    let mut response = WorkspaceBrowserScreenshot {
+        ok: true,
+        message: "workspace browser page captured through Chrome DevTools".to_string(),
+        id: selected.targets.id.clone(),
+        app_id: selected.targets.app_id.clone(),
+        browser_target_id: Some(selected.target.id.clone()),
+        target: Some(selected.target.clone()),
+        path,
+        width: image.width(),
+        height: image.height(),
+        scale: (scale * 1000.0).round() / 1000.0,
+        full_page,
+        title,
+        url,
+        warnings,
+    };
+    if let Some(warning) = record_browser_event(
+        &response.id,
+        "browser_screenshot",
+        json!({
+            "app_id": response.app_id.as_deref(),
+            "target_id": response.browser_target_id.as_deref(),
+            "width": response.width,
+            "height": response.height,
+            "full_page": full_page,
+            "title": response.title,
+            "url": response.url,
+        }),
+    ) {
+        response.warnings.push(warning);
+    }
+    Ok(response)
+}
+
+fn base64_decode(text: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let mut buffer = 0u32;
+    let mut bits = 0;
+    for byte in text.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' => continue,
+            other => bail!("invalid base64 byte {other}"),
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Ok(out)
+}
+
 fn select_browser_target_from_status(
     status: &WorkspaceStatus,
     app_id: Option<String>,
@@ -1115,12 +1661,15 @@ fn select_browser_target_from_status(
     timeout_ms: Option<u64>,
 ) -> Result<SelectedBrowserTarget> {
     let targets = workspace_browser_targets_from_status(status, app_id, user_data_dir, timeout_ms)?;
+    let last_used = read_last_browser_target(&status.runtime_dir);
     let (target, warnings) = select_page_target(
         &targets.targets,
         target_id.as_deref(),
         title_contains.as_deref(),
         url_contains.as_deref(),
+        last_used.as_deref(),
     )?;
+    remember_browser_target(&status.runtime_dir, &target.id);
     Ok(SelectedBrowserTarget {
         targets,
         target,
@@ -1287,11 +1836,29 @@ fn read_targets_once(
     Ok((endpoint, targets, warnings))
 }
 
+const LAST_BROWSER_TARGET_FILE: &str = "browser-target";
+
+/// The page target a tool used or opened last in this workspace.
+fn read_last_browser_target(runtime_dir: &Path) -> Option<String> {
+    fs::read_to_string(runtime_dir.join(LAST_BROWSER_TARGET_FILE))
+        .ok()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
+fn remember_browser_target(runtime_dir: &Path, target_id: &str) {
+    let _ = fs::write(runtime_dir.join(LAST_BROWSER_TARGET_FILE), target_id);
+}
+
+/// Pick a page: by target_id, title or URL when given; otherwise the page
+/// used or opened last, else the first page DevTools lists (Chrome lists
+/// the most recently active page first).
 fn select_page_target(
     targets: &[BrowserTarget],
     target_id: Option<&str>,
     title_contains: Option<&str>,
     url_contains: Option<&str>,
+    last_used: Option<&str>,
 ) -> Result<(BrowserTarget, Vec<String>)> {
     let title_filter = title_contains.map(str::to_ascii_lowercase);
     let url_filter = url_contains.map(str::to_ascii_lowercase);
@@ -1319,14 +1886,35 @@ fn select_page_target(
         if let Some(target_id) = target_id {
             bail!("no workspace browser page target matched target_id {target_id:?}");
         }
+        if title_contains.is_some() || url_contains.is_some() {
+            let pages: Vec<BrowserTarget> = targets
+                .iter()
+                .filter(|target| target.target_type == "page")
+                .cloned()
+                .collect();
+            bail!(
+                "no workspace browser page matches{}{}; open pages: {}",
+                title_contains
+                    .map(|title| format!(" title_contains {title:?}"))
+                    .unwrap_or_default(),
+                url_contains
+                    .map(|url| format!(" url_contains {url:?}"))
+                    .unwrap_or_default(),
+                page_target_candidates_summary(&pages, 5)
+            );
+        }
         bail!("no workspace browser page target exposed a loopback DevTools WebSocket");
     }
     let mut warnings = Vec::new();
-    if matches.len() > 1
-        && target_id.is_none()
-        && title_contains.is_none()
-        && url_contains.is_none()
-    {
+    let unfiltered = target_id.is_none() && title_contains.is_none() && url_contains.is_none();
+    if unfiltered && matches.len() > 1 {
+        if let Some(index) =
+            last_used.and_then(|id| matches.iter().position(|target| target.id == id))
+        {
+            return Ok((matches.remove(index), warnings));
+        }
+    }
+    if matches.len() > 1 && unfiltered {
         warnings.push(format!(
             "multiple page targets were available; selected first target {}. Pass target_id, title_contains, or url_contains to disambiguate. Candidates: {}",
             matches[0].id,
@@ -1546,10 +2134,58 @@ fn cdp_request(
 
 fn snapshot_expression(max_text_chars: usize) -> String {
     format!(
-        r#"(() => {{
+        r##"(() => {{
   const maxText = {max_text_chars};
   const clean = (value) => String(value || "").replace(/\s+/g, " ").trim();
   const rawText = document.body ? String(document.body.innerText || "") : "";
+  const shown = (element) => {{
+    const rect = element.getBoundingClientRect();
+    const style = getComputedStyle(element);
+    return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+  }};
+  const labelOf = (element) => {{
+    if (element.labels && element.labels.length) return clean(element.labels[0].innerText);
+    const label = element.getAttribute("aria-label") || element.getAttribute("placeholder") || element.title || "";
+    if (label) return clean(label);
+    const by = element.getAttribute("aria-labelledby");
+    return by ? clean((document.getElementById(by) || {{}}).innerText) : "";
+  }};
+  // A selector that matches this element and only it: its id or name when
+  // unique in the document, else a child (>) path from the nearest ancestor
+  // with a unique id, or from <html>, with :nth-of-type among siblings only.
+  // Every candidate is checked with querySelectorAll before it is returned.
+  const unique = (selector, element) => {{
+    try {{
+      const found = document.querySelectorAll(selector);
+      return found.length === 1 && found[0] === element;
+    }} catch (_) {{
+      return false;
+    }}
+  }};
+  const cssOf = (element) => {{
+    if (element.id && unique("#" + CSS.escape(element.id), element)) return "#" + CSS.escape(element.id);
+    const tag = element.tagName.toLowerCase();
+    if (element.name) {{
+      const byName = tag + "[name=" + JSON.stringify(element.name) + "]";
+      if (unique(byName, element)) return byName;
+    }}
+    const parts = [];
+    let current = element;
+    while (current && current.nodeType === 1 && current !== document.documentElement) {{
+      if (current !== element && current.id && unique("#" + CSS.escape(current.id), current)) {{
+        parts.unshift("#" + CSS.escape(current.id));
+        break;
+      }}
+      const parent = current.parentElement;
+      const name = current.tagName.toLowerCase();
+      const same = parent ? Array.from(parent.children).filter((child) => child.tagName === current.tagName) : [current];
+      parts.unshift(same.length > 1 ? name + ":nth-of-type(" + (same.indexOf(current) + 1) + ")" : name);
+      current = parent;
+    }}
+    if (current === document.documentElement) parts.unshift("html");
+    const path = parts.join(" > ");
+    return unique(path, element) ? path : null;
+  }};
   return {{
     title: String(document.title || ""),
     url: String(location.href || ""),
@@ -1566,9 +2202,24 @@ fn snapshot_expression(max_text_chars: usize) -> String {
         href: String(anchor.href || "")
       }}))
       .filter((link) => link.text || link.href)
-      .slice(0, 80)
+      .slice(0, 80),
+    inputs: Array.from(document.querySelectorAll("input,textarea,select,button,[contenteditable=''],[contenteditable='true']"))
+      .filter(shown)
+      .filter((element) => !(element.tagName === "INPUT" && element.type === "hidden"))
+      .map((element) => ({{
+        tag: element.tagName.toLowerCase(),
+        type: element.type || null,
+        name: element.name || null,
+        label: labelOf(element) || (element.tagName === "BUTTON" ? clean(element.innerText) : ""),
+        value: element.type === "password"
+          ? (element.value ? "(set)" : "")
+          : String(element.value !== undefined ? element.value : (element.innerText || "")).slice(0, 200),
+        selector: cssOf(element),
+        focused: document.activeElement === element
+      }}))
+      .slice(0, 60)
   }};
-}})()"#
+}})()"##
     )
 }
 
@@ -1825,7 +2476,11 @@ fn click_expression(
     if (element.disabled || element.getAttribute("aria-disabled") === "true") throw new Error("matched browser element is disabled");
     if (matchKind !== "viewport") {{
       element.scrollIntoView({{ block: "center", inline: "center" }});
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      // Background tabs get no animation frames; do not wait past 100 ms.
+      await Promise.race([
+        new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+        new Promise((resolve) => setTimeout(resolve, 100))
+      ]);
     }}
     const rect = element.getBoundingClientRect();
     const x = clientX === null ? rect.left + Math.max(1, rect.width / 2) : clientX;
@@ -2570,6 +3225,14 @@ mod tests {
     }
 
     #[test]
+    fn base64_round_trips() {
+        for sample in [&b""[..], b"a", b"ab", b"abc", b"\x89PNG\r\n\x1a\n\x00\xff"] {
+            assert_eq!(base64_decode(&base64_encode(sample)).unwrap(), sample);
+        }
+        assert!(base64_decode("a$b").is_err());
+    }
+
+    #[test]
     fn page_target_selection_can_disambiguate_by_title_or_url() {
         let targets = vec![
             BrowserTarget {
@@ -2589,12 +3252,12 @@ mod tests {
         ];
 
         let (target, warnings) =
-            select_page_target(&targets, None, Some("gpu"), None).expect("target selected");
+            select_page_target(&targets, None, Some("gpu"), None, None).expect("target selected");
         assert_eq!(target.id, "two");
         assert!(warnings.is_empty());
 
         let (target, warnings) =
-            select_page_target(&targets, None, None, None).expect("first target selected");
+            select_page_target(&targets, None, None, None, None).expect("first target selected");
         assert_eq!(target.id, "one");
         assert!(warnings
             .iter()
@@ -2602,6 +3265,17 @@ mod tests {
         assert!(warnings
             .iter()
             .any(|warning| warning.contains("Amazon GPU Search")));
+
+        let (target, warnings) = select_page_target(&targets, None, None, None, Some("two"))
+            .expect("last used target selected");
+        assert_eq!(target.id, "two");
+        assert!(warnings.is_empty());
+        let (target, _) = select_page_target(&targets, None, None, None, Some("gone"))
+            .expect("missing last used target falls back");
+        assert_eq!(target.id, "one");
+        let (target, _) = select_page_target(&targets, None, Some("inbox"), None, Some("two"))
+            .expect("filters win over the last used target");
+        assert_eq!(target.id, "one");
     }
 
     #[test]
@@ -2667,6 +3341,7 @@ mod tests {
                     text: "Checkout".to_string(),
                     href: "https://example-grocery.test/checkout".to_string(),
                 }],
+                inputs: Vec::new(),
             }),
             agent_mode: None,
             target_handles: None,
@@ -2757,6 +3432,7 @@ mod tests {
             text_truncated: false,
             headings: Vec::new(),
             links: Vec::new(),
+            inputs: Vec::new(),
         };
         let (title, url) =
             refresh_target_document(&target, Duration::from_millis(500), Some(&page))
@@ -2845,6 +3521,7 @@ mod tests {
                     text: "Milk".to_string(),
                     href: "https://example-grocery.test/item/milk".to_string(),
                 }],
+                inputs: Vec::new(),
             }),
             agent_mode: None,
             target_handles: None,
