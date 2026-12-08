@@ -382,17 +382,29 @@ pub fn session_only_target(step: &Value) -> bool {
     any && !stable
 }
 
-/// A pointer step with a window target uses window coordinates; without
-/// one it uses workspace coordinates. Losing the target would move its
-/// clicks, so such a step must name its window in a lasting way.
-fn check_coordinate_targets(steps: &[Value]) -> Result<()> {
+/// A step that names its window only by window_id, pid or a generated app id
+/// would lose its target when saved: a pointer step would then use workspace
+/// coordinates, and any other step would act on the previous step's window.
+/// Such a step must name its window in a lasting way.
+fn check_lasting_targets(steps: &[Value]) -> Result<()> {
     for (index, step) in steps.iter().enumerate() {
-        let action = step.get("action").and_then(Value::as_str).unwrap_or("");
-        if POINTER_ACTIONS.contains(&action) && session_only_target(step) {
+        if !session_only_target(step) {
+            continue;
+        }
+        // The executor matches actions case-insensitively; so does this check.
+        let action = step
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if POINTER_ACTIONS.contains(&action.as_str()) {
             bail!(
                 "step {index} ({action}) uses coordinates relative to a window named only by window_id, pid or app id, which a new workspace will not have; add title_contains, class_contains or app (the launch name) to that step so the recipe clicks the same place"
             );
         }
+        bail!(
+            "step {index} ({action}) names its window only by window_id, pid or app id, which a new workspace will not have, so the recipe would act on another window; add title_contains, class_contains or app (the launch name) to that step"
+        );
     }
     Ok(())
 }
@@ -559,11 +571,11 @@ pub fn save(
     replace: bool,
 ) -> Result<SaveOut> {
     slug(&recipe.name)?;
-    if recipe
-        .steps
-        .iter()
-        .any(|step| step.get("action").and_then(Value::as_str).is_none())
-    {
+    if recipe.steps.iter().any(|step| {
+        step.get("action")
+            .and_then(Value::as_str)
+            .is_none_or(|action| action.trim().is_empty())
+    }) {
         bail!("every step must be an object with an \"action\"");
     }
     let mut text_params = Vec::new();
@@ -581,7 +593,7 @@ pub fn save(
         }
         text_params = found.text_params;
     }
-    check_coordinate_targets(&recipe.steps)?;
+    check_lasting_targets(&recipe.steps)?;
     let mut stripped_session_ids = false;
     recipe.steps = recipe
         .steps
@@ -691,14 +703,49 @@ mod tests {
         assert!(!session_only_target(
             &json!({"action": "click", "x": 1, "y": 2})
         ));
-        let error = check_coordinate_targets(&[
-            json!({"action": "key", "key": "a", "window_id": "7"}),
-            json!({"action": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4, "window_id": "7"}),
+        let error = check_lasting_targets(&[
+            json!({"action": "key", "key": "a", "title_contains": "Editor"}),
+            json!({"action": "Drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4, "window_id": "7"}),
         ])
         .unwrap_err()
         .to_string();
-        assert!(error.starts_with("step 1 (drag)"), "{error}");
-        assert!(check_coordinate_targets(&[
+        assert!(
+            error.starts_with("step 1 (drag) uses coordinates"),
+            "{error}"
+        );
+        let error =
+            check_lasting_targets(&[json!({"action": "CLICK", "x": 1, "y": 2, "window_id": "7"})])
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.starts_with("step 0 (click) uses coordinates"),
+            "{error}"
+        );
+        for action in [
+            "close_window",
+            "focus_window",
+            "wait_window_gone",
+            "key",
+            "type",
+            "ui_invoke",
+        ] {
+            let error = check_lasting_targets(&[json!({"action": action, "window_id": "7"})])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("would act on another window"),
+                "{action}: {error}"
+            );
+        }
+        assert!(
+            check_lasting_targets(&[json!({"action": "close_window", "app": "app-42"})]).is_err()
+        );
+        assert!(check_lasting_targets(&[
+            json!({"action": "close_window", "window_id": "7", "class_contains": "Gedit"})
+        ])
+        .is_ok());
+        assert!(check_lasting_targets(&[json!({"action": "key", "key": "Return"})]).is_ok());
+        assert!(check_lasting_targets(&[
             json!({"action": "click", "x": 1, "y": 2, "window_id": "7", "title_contains": "Editor"})
         ])
         .is_ok());
@@ -742,7 +789,9 @@ mod tests {
             before: String::new(),
             check: String::new(),
             params: params(json!({"who": null})),
-            steps: vec![json!({"action": "type", "text": "hi {{who}}", "window_id": "9"})],
+            steps: vec![
+                json!({"action": "type", "text": "hi {{who}}", "window_id": "9", "title_contains": "Editor"}),
+            ],
             window_size: None,
             notes: String::new(),
             runs: 9,
