@@ -249,7 +249,12 @@ pub(crate) fn start_accessibility(
             return Err(error.into());
         }
     };
-    fs::write(address_file, address)?;
+    if let Err(error) = fs::write(&address_file, address) {
+        drop(service);
+        let _ = bus.kill();
+        let _ = bus.wait();
+        return Err(error).with_context(|| format!("write {}", address_file.display()));
+    }
     Ok(Some((bus, service)))
 }
 

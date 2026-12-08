@@ -4149,10 +4149,16 @@ fn step_event_detail(detail: serde_json::Value) -> Result<serde_json::Value> {
     let recordable = detail.get("recordable") == Some(&serde_json::Value::Bool(true));
     let mut step = step.clone();
     let mut omitted = Vec::new();
+    let mut omitted_text = Vec::new();
     if !recordable {
         for field in STEP_TEXT_FIELDS {
-            if step.remove(*field).is_some() {
+            if let Some(value) = step.remove(*field) {
                 omitted.push(serde_json::Value::String((*field).to_string()));
+                match value {
+                    serde_json::Value::String(text) if !text.is_empty() => omitted_text.push(text),
+                    serde_json::Value::Null => {}
+                    other => omitted_text.push(other.to_string()),
+                }
             }
         }
     }
@@ -4161,6 +4167,15 @@ fn step_event_detail(detail: serde_json::Value) -> Result<serde_json::Value> {
         copy_event_metadata_field(&detail, &mut sanitized, field);
     }
     if let Some(serde_json::Value::String(error)) = sanitized.get_mut("error") {
+        // An error message must not carry the text the step omits, whatever
+        // formatted it: replace it as written and as Rust debug-quotes it.
+        for text in &omitted_text {
+            for form in [format!("{text:?}"), text.clone()] {
+                if !form.is_empty() && error.contains(&form) {
+                    *error = error.replace(&form, "[omitted]");
+                }
+            }
+        }
         if error.len() > 2000 {
             let mut end = 2000;
             while !error.is_char_boundary(end) {
@@ -10153,6 +10168,19 @@ mod tests {
             serde_json::json!({"ok": true, "step": {"text": "no action"}}),
         )
         .is_err());
+
+        let detail = metadata_only_browser_event_detail(
+            "step",
+            serde_json::json!({
+                "ok": false,
+                "error": "spin button \"Rooms\" takes a number, not \"hunter2 \\\"x\\\"\"; also hunter2 \"x\"",
+                "step": {"action": "ui_set_value", "value": "hunter2 \"x\""}
+            }),
+        )
+        .expect("failed step event sanitizes");
+        let error = detail["error"].as_str().unwrap();
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(error.contains("[omitted]"), "{error}");
     }
 
     fn daemon_state_for_test(name: &str) -> DaemonState {

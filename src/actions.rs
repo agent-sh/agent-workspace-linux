@@ -243,6 +243,43 @@ fn describe_target(target: &Target) -> String {
     parts.join(", ")
 }
 
+/// The window id a step names, checked against its other selectors: a
+/// step that gives both acts on that window only, and fails when it does not
+/// match them.
+fn checked_window_id(env: &Env<'_>, target: &Target) -> Result<Option<String>> {
+    let Some(window_id) = target.window_id.clone() else {
+        return Ok(None);
+    };
+    if target.title_contains.is_none()
+        && target.class_contains.is_none()
+        && target.pid.is_none()
+        && target.app_id.is_none()
+    {
+        return Ok(Some(window_id));
+    }
+    let response = checked(workspace::list_windows(
+        env.id,
+        true,
+        target.title_contains.clone(),
+        target.class_contains.clone(),
+        target.pid,
+        target.app_id.clone(),
+    ))?;
+    if response
+        .windows
+        .unwrap_or_default()
+        .iter()
+        .any(|window| window.id == window_id)
+    {
+        Ok(Some(window_id))
+    } else {
+        bail!(
+            "window {window_id} does not match {}",
+            describe_target(target)
+        )
+    }
+}
+
 /// The accessibility tree of the step's window app.
 fn tree(env: &Env<'_>, step: &Value, ctx: &mut Ctx) -> Result<Tree> {
     let window = resolve_window(env, step, ctx)?;
@@ -683,6 +720,43 @@ pub fn run(env: &Env<'_>, step: &Value, ctx: &mut Ctx) -> Result<Value> {
             std::thread::sleep(Duration::from_millis(ms));
             json!({"waited_ms": ms})
         }
+        "wait_window" if Target::of(step).window_id.is_some() => {
+            // The daemon's wait matches by filters only; wait for this id.
+            let target = Target::of(step);
+            let wanted = target.window_id.clone().expect("guarded by the match arm");
+            let timeout = Duration::from_millis(
+                int(step, "timeout_ms").unwrap_or(10_000).clamp(0, 120_000) as u64,
+            );
+            let started = Instant::now();
+            loop {
+                let response = checked(workspace::list_windows(
+                    id,
+                    false,
+                    target.title_contains.clone(),
+                    target.class_contains.clone(),
+                    target.pid,
+                    target.app_id.clone(),
+                ))?;
+                if let Some(window) = response
+                    .windows
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|window| window.id == wanted)
+                {
+                    let brief = window_brief(&window);
+                    ctx.last_window = Some(window);
+                    break json!({"window": brief, "ms": started.elapsed().as_millis() as u64});
+                }
+                if started.elapsed() > timeout {
+                    bail!(
+                        "no visible window matches {} after {} ms",
+                        describe_target(&target),
+                        timeout.as_millis()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
         "wait_window" => {
             let target = Target::of(step);
             let timeout = int(step, "timeout_ms").unwrap_or(10_000).clamp(0, 120_000) as u64;
@@ -735,16 +809,10 @@ pub fn run(env: &Env<'_>, step: &Value, ctx: &mut Ctx) -> Result<Value> {
         }
         "focus_window" => {
             let target = Target::or_last(step, ctx);
-            let response = match (
-                &target.window_id,
-                target.title_contains.is_none()
-                    && target.class_contains.is_none()
-                    && target.pid.is_none()
-                    && target.app_id.is_none(),
-            ) {
-                (Some(window_id), true) => checked(workspace::focus_window(id, window_id.clone()))?,
-                _ if target.is_empty() => bail!("focus_window needs a window"),
-                _ => checked(workspace::focus_matching_window(
+            let response = match checked_window_id(env, &target)? {
+                Some(window_id) => checked(workspace::focus_window(id, window_id))?,
+                None if target.is_empty() => bail!("focus_window needs a window"),
+                None => checked(workspace::focus_matching_window(
                     id,
                     target.title_contains,
                     target.class_contains,
@@ -819,16 +887,10 @@ pub fn run(env: &Env<'_>, step: &Value, ctx: &mut Ctx) -> Result<Value> {
         }
         "close_window" => {
             let target = Target::or_last(step, ctx);
-            let only_id = target.title_contains.is_none()
-                && target.class_contains.is_none()
-                && target.pid.is_none()
-                && target.app_id.is_none();
-            let response = match &target.window_id {
-                Some(window_id) if only_id => {
-                    checked(workspace::close_window(id, window_id.clone(), false))?
-                }
-                _ if target.is_empty() => bail!("close_window needs a window"),
-                _ => checked(workspace::close_matching_window(
+            let response = match checked_window_id(env, &target)? {
+                Some(window_id) => checked(workspace::close_window(id, window_id, false))?,
+                None if target.is_empty() => bail!("close_window needs a window"),
+                None => checked(workspace::close_matching_window(
                     id,
                     target.title_contains,
                     target.class_contains,
@@ -977,6 +1039,35 @@ pub fn ui_tree(
     tree(env, step, &mut ctx)?.tree(max_depth, max_nodes, interactive_only)
 }
 
+/// A step that named its window only by session ids (window_id, pid,
+/// generated app id) is logged with the window's class too, so a recipe
+/// saved from the log still targets that window, and its coordinates stay
+/// window-relative, in a new workspace.
+fn add_lasting_target(step: &mut Value, ctx: &Ctx) {
+    if !crate::recipes::session_only_target(step) {
+        return;
+    }
+    let Some(window) = &ctx.last_window else {
+        return;
+    };
+    let (key, value) = match window
+        .wm_class
+        .clone()
+        .or_else(|| window.wm_instance.clone())
+        .filter(|class| !class.is_empty())
+    {
+        Some(class) => ("class_contains", class),
+        None if !window.title.is_empty() => ("title_contains", window.title.clone()),
+        None => return,
+    };
+    match step.get_mut("window").and_then(Value::as_object_mut) {
+        Some(object) => {
+            object.insert(key.to_string(), json!(value));
+        }
+        None => step[key] = json!(value),
+    }
+}
+
 /// Run a step and log it to the workspace event log as a "step" event, so a
 /// run that worked can be saved as a recipe. Screenshots are not logged.
 pub fn run_logged(env: &Env<'_>, index: usize, step: &Value, ctx: &mut Ctx) -> Result<Value> {
@@ -984,11 +1075,15 @@ pub fn run_logged(env: &Env<'_>, index: usize, step: &Value, ctx: &mut Ctx) -> R
     let result = run(env, step, ctx);
     let action = text(step, "action").unwrap_or("").to_ascii_lowercase();
     if action != "screenshot" && step.is_object() && text(step, "action").is_some() {
+        let mut logged = step.clone();
+        if result.is_ok() {
+            add_lasting_target(&mut logged, ctx);
+        }
         let mut detail = json!({
             "ok": result.is_ok(),
             "ms": started.elapsed().as_millis() as u64,
             "index": index,
-            "step": step,
+            "step": logged,
         });
         if env.recordable {
             detail["recordable"] = json!(true);
