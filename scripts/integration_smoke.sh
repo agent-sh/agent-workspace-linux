@@ -331,7 +331,13 @@ if [[ -n "$GUI_EDITOR_BIN" ]]; then
   EDITOR_ID="editor-smoke-$$"
   WORKSPACE_IDS+=("$EDITOR_ID")
   run_awl workspace start --ack-hidden-workspace --id "$EDITOR_ID" --purpose "GUI editor smoke" > "$SMOKE_DIR/editor-start.json"
-  run_awl workspace launch --id "$EDITOR_ID" --name gui-editor --env XDG_CACHE_HOME=/tmp/agent-workspace-cache --wait-window --screenshot-window --window-timeout-ms 20000 -- "$GUI_EDITOR_BIN" "$EDITOR_DIR/editor-note.txt" > "$SMOKE_DIR/editor-launch.json"
+  # gnome-text-editor would reopen the user's saved session and load those
+  # files beside the note; open the note alone and leave that session as is.
+  EDITOR_ARGS=()
+  if [[ "$(basename "$GUI_EDITOR_BIN")" == "gnome-text-editor" ]]; then
+    EDITOR_ARGS=(--ignore-session)
+  fi
+  run_awl workspace launch --id "$EDITOR_ID" --name gui-editor --env XDG_CACHE_HOME=/tmp/agent-workspace-cache --wait-window --screenshot-window --window-timeout-ms 20000 -- "$GUI_EDITOR_BIN" "${EDITOR_ARGS[@]}" "$EDITOR_DIR/editor-note.txt" > "$SMOKE_DIR/editor-launch.json"
   assert_json '.ok == true and (.screenshot.bytes > 0) and ((.windows | length) > 0)' "$SMOKE_DIR/editor-launch.json"
   EDITOR_APP_ID="$(jq -r '.apps[0].id' "$SMOKE_DIR/editor-launch.json")"
   EDITOR_TEXT=$'edited-from-integration-smoke\neditor-save-ok\n'
