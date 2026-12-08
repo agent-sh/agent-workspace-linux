@@ -1149,6 +1149,9 @@ pub struct BrowserTypeRequest {
     pub wait_ms: Option<u64>,
     pub snapshot: Option<bool>,
     pub max_text_chars: Option<usize>,
+    /// When Enter provably did nothing (no submit event, no navigation, the
+    /// page did not take the key), submit the field's form. Off by default.
+    pub form_submit_fallback: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
@@ -1165,7 +1168,14 @@ pub struct BrowserTypeResult {
     pub method: String,
     /// Characters in the field after typing (passwords report only this).
     pub value_chars: usize,
+    /// A submit event fired, a navigation started, or the fallback ran.
     pub submitted: bool,
+    /// With submit=true: form_submitted (Enter fired the form's submit
+    /// event, also when a script sends it with fetch), navigated,
+    /// page_handled_enter (the page took the key; nothing more is done),
+    /// no_effect, form_submit_fallback or no_form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_outcome: Option<String>,
     pub navigated: bool,
 }
 
@@ -1202,8 +1212,10 @@ pub struct WorkspaceBrowserScreenshot {
     pub path: PathBuf,
     pub width: u32,
     pub height: u32,
-    /// Image pixels per page CSS pixel; divide image coordinates by it for
-    /// workspace_browser_click viewport_x/viewport_y.
+    /// Image pixels per page CSS pixel. Image coordinates divided by it
+    /// are viewport coordinates for workspace_browser_click viewport_x and
+    /// viewport_y; for a full_page image they are page coordinates, so
+    /// subtract the page's scroll offset first.
     pub scale: f64,
     pub full_page: bool,
     #[serde(default)]
@@ -1333,16 +1345,27 @@ fn type_locate_expression(request: &BrowserTypeRequest) -> String {
   if (element.disabled || element.readOnly) throw new Error("the field is disabled or read-only");
   element.scrollIntoView({{ block: "center", inline: "center" }});
   element.focus();
+  // clear selects the old text, so the typed text replaces it as trusted
+  // input; assigning .value would bypass framework-controlled fields.
   if ({clear}) {{
-    if ("value" in element) {{
-      element.value = "";
-      element.dispatchEvent(new Event("input", {{ bubbles: true }}));
+    if ("value" in element && typeof element.select === "function") {{
+      element.select();
     }} else {{
-      document.execCommand("selectAll");
-      document.execCommand("delete");
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
     }}
   }} else if ("value" in element && typeof element.setSelectionRange === "function") {{
     try {{ element.setSelectionRange(element.value.length, element.value.length); }} catch (_) {{}}
+  }} else {{
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    range.collapse(false);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
   }}
   window.__awTypeTarget = element;
   return {{
@@ -1353,6 +1376,66 @@ fn type_locate_expression(request: &BrowserTypeRequest) -> String {
   }};
 }})()"#
     )
+}
+
+/// Listeners that record what an Enter keypress does: a submit event in
+/// the capture phase (before any page handler can stop it), a navigation
+/// start, and whether the page's own keydown handler took the key.
+const SUBMIT_WATCH_JS: &str = r#"(() => {
+  window.__awSubmitSeen = false;
+  window.__awNavigating = false;
+  window.__awEnterPrevented = false;
+  if (!window.__awSubmitWatch) {
+    window.__awSubmitWatch = true;
+    window.addEventListener("submit", () => { window.__awSubmitSeen = true; }, true);
+    window.addEventListener("beforeunload", () => { window.__awNavigating = true; }, true);
+    if (window.navigation) window.navigation.addEventListener("navigate", () => { window.__awNavigating = true; });
+    window.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") setTimeout(() => { if (event.defaultPrevented) window.__awEnterPrevented = true; }, 0);
+    }, true);
+  }
+  return true;
+})()"#;
+
+const SUBMIT_EVIDENCE_JS: &str = r#"({s: window.__awSubmitSeen === true, n: window.__awNavigating === true, p: window.__awEnterPrevented === true, o: performance.timeOrigin})"#;
+
+struct SubmitEvidence {
+    submit_event: bool,
+    navigating: bool,
+    enter_prevented: bool,
+}
+
+/// What Enter did. A page that cannot be read (it is unloading, or a new
+/// document replaced it) counts as navigating, never as "nothing happened".
+fn submit_evidence(page: &mut PageSession, origin_before: f64) -> SubmitEvidence {
+    match page.eval(SUBMIT_EVIDENCE_JS) {
+        Ok(value) => {
+            let new_document = value["o"]
+                .as_f64()
+                .is_some_and(|origin| origin != origin_before);
+            SubmitEvidence {
+                submit_event: value["s"] == true,
+                navigating: value["n"] == true || new_document,
+                enter_prevented: value["p"] == true,
+            }
+        }
+        Err(_) => SubmitEvidence {
+            submit_event: false,
+            navigating: true,
+            enter_prevented: false,
+        },
+    }
+}
+
+/// Does the field hold the typed text: exactly when it was cleared, at its
+/// end otherwise. Compares in the page, so the value never leaves it.
+fn type_result_ok(page: &mut PageSession, text: &str, clear: bool) -> Result<bool> {
+    let value = page.eval(&format!(
+        r#"(() => {{ const e = window.__awTypeTarget; if (!e || !e.isConnected) return false; const t = {text}; let v = String("value" in e ? e.value : e.innerText); if (!("value" in e)) v = v.replace(/\n+$/, ""); return {clear} ? v === t : v.endsWith(t); }})()"#,
+        text = json_literal(Some(text)),
+        clear = clear
+    ))?;
+    Ok(value.as_bool().unwrap_or(false))
 }
 
 const TYPE_VALUE_CHARS: &str = r#"(() => { const e = window.__awTypeTarget; if (!e || !e.isConnected) return -1; return String("value" in e ? e.value : e.innerText).length; })()"#;
@@ -1389,29 +1472,56 @@ pub fn workspace_browser_type(
     )?;
     let timeout = cdp_timeout(timeout_ms);
     let mut page = PageSession::open(&selected.target, timeout)?;
-    let found = page.eval(&type_locate_expression(&request))?;
+    // Focus emulation first, so the page treats the field as focused while
+    // it is selected and typed into in a background window.
     let _ = page.call(
         "Emulation.setFocusEmulationEnabled",
         json!({"enabled": true}),
     );
+    let found = page.eval(&type_locate_expression(&request))?;
     let before = page.eval(TYPE_VALUE_CHARS)?.as_i64().unwrap_or(-1);
     let mut method = "cdp_insert_text";
-    if !request.text.is_empty() {
-        page.call("Input.insertText", json!({"text": request.text}))?;
-        let after = page.eval(TYPE_VALUE_CHARS)?.as_i64().unwrap_or(-1);
-        if after == before {
-            // Set the value the way frameworks expect and fire input/change.
-            page.eval(&format!(
-                r#"(() => {{ const e = window.__awTypeTarget; const t = {}; if ("value" in e) {{ const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e), "value"); const v = e.value + t; d && d.set ? d.set.call(e, v) : (e.value = v); e.dispatchEvent(new Event("input", {{ bubbles: true }})); e.dispatchEvent(new Event("change", {{ bubbles: true }})); }} else {{ document.execCommand("insertText", false, t); }} return true; }})()"#,
-                json_literal(Some(&request.text))
-            ))?;
-            method = "dom_value";
+    if request.text.is_empty() {
+        if request.clear && before > 0 {
+            // Delete the selected text with a trusted Backspace.
+            for kind in ["rawKeyDown", "keyUp"] {
+                page.call(
+                    "Input.dispatchKeyEvent",
+                    json!({"type": kind, "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8}),
+                )?;
+            }
+            method = "cdp_backspace";
         }
+    } else {
+        page.call("Input.insertText", json!({"text": request.text}))?;
+    }
+    if !type_result_ok(&mut page, &request.text, request.clear)? && !request.text.is_empty() {
+        // The page ignored the inserted text: set the whole value the way
+        // frameworks expect (the native setter), then fire input and change.
+        page.eval(&format!(
+            r#"(() => {{ const e = window.__awTypeTarget; const t = {text}; const clear = {clear}; if ("value" in e) {{ const d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e), "value"); const v = clear ? t : e.value + t; d && d.set ? d.set.call(e, v) : (e.value = v); e.dispatchEvent(new Event("input", {{ bubbles: true }})); e.dispatchEvent(new Event("change", {{ bubbles: true }})); }} else {{ if (clear) {{ document.execCommand("selectAll"); }} document.execCommand("insertText", false, t); }} return true; }})()"#,
+            text = json_literal(Some(&request.text)),
+            clear = request.clear
+        ))?;
+        method = "dom_value";
+    }
+    if !type_result_ok(&mut page, &request.text, request.clear)? {
+        bail!(
+            "the field does not hold the typed text ({} characters{}) after typing; read it with workspace_browser_snapshot before retrying",
+            request.text.chars().count(),
+            if request.clear { ", replacing its old text" } else { "" }
+        );
     }
     let value_chars = page.eval(TYPE_VALUE_CHARS)?.as_i64().unwrap_or(-1).max(0) as usize;
     let mut navigated = false;
+    let mut submitted = false;
+    let mut submit_outcome = None;
     if request.submit {
         let origin_before = page.time_origin();
+        // Watch what Enter does before pressing it: a submit event (also one
+        // a script handles with fetch), a navigation starting, or the page
+        // taking the key itself. Only that evidence decides what follows.
+        page.eval(SUBMIT_WATCH_JS)?;
         for (kind, text) in [("rawKeyDown", None), ("char", Some("\r")), ("keyUp", None)] {
             let mut event = json!({"type": kind, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13});
             if let Some(text) = text {
@@ -1420,10 +1530,48 @@ pub fn workspace_browser_type(
             page.call("Input.dispatchKeyEvent", event)?;
         }
         std::thread::sleep(Duration::from_millis(250));
-        if page.time_origin() == origin_before {
-            let _ = page.eval(r#"(() => { const f = window.__awTypeTarget && window.__awTypeTarget.form; if (f) { f.requestSubmit ? f.requestSubmit() : f.submit(); return true; } return false; })()"#);
+        let seen = submit_evidence(&mut page, origin_before);
+        let outcome = if seen.submit_event {
+            "form_submitted"
+        } else if seen.navigating {
+            "navigated"
+        } else if seen.enter_prevented {
+            "page_handled_enter"
+        } else if request.form_submit_fallback {
+            // Enter provably submitted nothing and started no navigation, and
+            // the page did not take the key: submit the field's form once.
+            let fell_back = page
+                .eval(r#"(() => { const f = window.__awTypeTarget && window.__awTypeTarget.form; if (!f) return false; f.requestSubmit ? f.requestSubmit() : f.submit(); return true; })()"#)?
+                .as_bool()
+                .unwrap_or(false);
+            if fell_back {
+                "form_submit_fallback"
+            } else {
+                "no_form"
+            }
+        } else {
+            "no_effect"
+        };
+        submitted = matches!(
+            outcome,
+            "form_submitted" | "navigated" | "form_submit_fallback"
+        );
+        if submitted {
+            // A script that submits with fetch never navigates: give a
+            // navigation a moment to start, and wait for it only if it does.
+            let started = Instant::now();
+            let mut seen = submit_evidence(&mut page, origin_before);
+            while !seen.navigating && started.elapsed() < Duration::from_millis(750) {
+                std::thread::sleep(Duration::from_millis(100));
+                seen = submit_evidence(&mut page, origin_before);
+            }
+            if seen.navigating {
+                navigated = page
+                    .wait_new_document(origin_before, timeout.min(Duration::from_secs(15)))
+                    || page.time_origin() != origin_before;
+            }
         }
-        navigated = page.wait_new_document(origin_before, timeout.min(Duration::from_secs(15)));
+        submit_outcome = Some(outcome.to_string());
     }
     if let Some(ms) = request.wait_ms {
         std::thread::sleep(Duration::from_millis(ms.min(30_000)));
@@ -1461,7 +1609,8 @@ pub fn workspace_browser_type(
         text_chars: request.text.chars().count(),
         method: method.to_string(),
         value_chars,
-        submitted: request.submit,
+        submitted,
+        submit_outcome,
         navigated,
     };
     let response = WorkspaceBrowserType {
@@ -1495,6 +1644,7 @@ pub(crate) fn browser_type_event_detail(response: &WorkspaceBrowserType) -> serd
         "tag_name": response.typed.as_ref().map(|typed| typed.tag_name.as_str()),
         "text_chars": response.typed.as_ref().map(|typed| typed.text_chars),
         "submitted": response.typed.as_ref().map(|typed| typed.submitted),
+        "submit_outcome": response.typed.as_ref().and_then(|typed| typed.submit_outcome.as_deref()),
         "title": response.target.as_ref().map(|target| target.title.as_str()),
         "current_url": response.target.as_ref().map(|target| target.url.as_str()),
     })
@@ -1528,6 +1678,8 @@ pub fn workspace_browser_screenshot(
     let mut page = PageSession::open(&selected.target, timeout)?;
     let mut params =
         json!({"format": "png", "captureBeyondViewport": full_page, "fromSurface": true});
+    // CSS width the image covers: the clip for a full page, else the viewport.
+    let mut captured_css_width = None;
     if full_page {
         let metrics = page.call("Page.getLayoutMetrics", json!({}))?;
         let size = metrics
@@ -1539,6 +1691,7 @@ pub fn workspace_browser_screenshot(
         let height = size["height"].as_f64().unwrap_or(0.0);
         if width > 0.0 && height > 0.0 {
             params["clip"] = json!({"x": 0, "y": 0, "width": width.ceil(), "height": height.min(16_384.0).ceil(), "scale": 1});
+            captured_css_width = Some(width.ceil());
         }
     }
     let shot = page.call("Page.captureScreenshot", params)?;
@@ -1585,8 +1738,9 @@ pub fn workspace_browser_screenshot(
         std::process::id()
     ));
     fs::write(&path, &png).with_context(|| format!("write {}", path.display()))?;
-    let scale = if viewport_width > 0.0 {
-        f64::from(image.width()) / viewport_width
+    let css_width = captured_css_width.unwrap_or(viewport_width);
+    let scale = if css_width > 0.0 {
+        f64::from(image.width()) / css_width
     } else {
         1.0
     };

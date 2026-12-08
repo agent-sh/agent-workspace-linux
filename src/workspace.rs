@@ -4104,6 +4104,7 @@ fn metadata_only_browser_event_detail(
             "tag_name",
             "text_chars",
             "submitted",
+            "submit_outcome",
             "title",
             "current_url",
         ][..],

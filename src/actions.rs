@@ -636,6 +636,7 @@ fn run_browser_step(env: &Env<'_>, action: &str, step: &Value, ctx: &mut Ctx) ->
                 wait_ms,
                 snapshot: flag(step, "snapshot"),
                 max_text_chars,
+                form_submit_fallback: flag(step, "form_submit_fallback").unwrap_or(false),
             };
             browser_detail(browser::workspace_browser_type(
                 id,

@@ -201,7 +201,7 @@ bearing handshake is rejected with `403 Forbidden`.
 
 `workspace_browser_snapshot` lists the page's fields and buttons with a unique
 CSS selector each: type into one with `workspace_browser_type` (`clear`,
-`submit`), click it with `workspace_browser_click`, and look at the page with
+`submit`; submit presses Enter once and reports `submit_outcome`), click it with `workspace_browser_click`, and look at the page with
 `workspace_browser_screenshot` (`full_page` for the whole page). Without
 `target_id`, `title_contains` or `url_contains`, browser tools act on the page
 used or opened last. Batches take the same as steps: open_browser,
