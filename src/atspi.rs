@@ -537,6 +537,12 @@ impl Tree {
     }
 
     fn text(&self, node: &Node, interfaces: &[String]) -> Option<String> {
+        self.full_text(node, interfaces)
+            .map(|content| content.chars().take(MAX_TEXT_CHARS).collect())
+    }
+
+    /// The element's whole text, for checking a value that was just set.
+    fn full_text(&self, node: &Node, interfaces: &[String]) -> Option<String> {
         if !interfaces.iter().any(|name| name == "org.a11y.atspi.Text") {
             return None;
         }
@@ -548,8 +554,7 @@ impl Tree {
         )
         .ok()?;
         let count: i32 = text.get_property("CharacterCount").ok()?;
-        let content: String = text.call("GetText", &(0i32, count)).ok()?;
-        Some(content.chars().take(MAX_TEXT_CHARS).collect())
+        text.call("GetText", &(0i32, count)).ok()
     }
 
     fn actions(&self, node: &Node) -> Vec<String> {
@@ -816,14 +821,25 @@ impl Tree {
                     .map_err(|error| anyhow!("{error}"))?;
                 let now: f64 = proxy.get_property("CurrentValue").unwrap_or(f64::NAN);
                 if (now - number).abs() > 1e-9 {
+                    // Name the range, never the value: errors reach the event log.
+                    let min: f64 = proxy.get_property("MinimumValue").unwrap_or(f64::NAN);
+                    let max: f64 = proxy.get_property("MaximumValue").unwrap_or(f64::NAN);
                     bail!(
-                        "{} {:?} kept the value {now} instead of {number}; check its range",
+                        "{} {:?} did not take the value; its range is {min} to {max}",
                         node.role,
                         node.name
                     );
                 }
                 return Ok(SetValue::Done(self.result_after_set(&node, "value")));
             }
+        }
+        if has("org.a11y.atspi.Value") && value.trim().parse::<f64>().is_err() {
+            bail!(
+                "{} {:?} takes a number; the value given ({} characters) is not one",
+                node.role,
+                node.name,
+                value.chars().count()
+            );
         }
         if has("org.a11y.atspi.EditableText") {
             let editable = proxy(
@@ -836,7 +852,7 @@ impl Tree {
             if matches!(accepted, Ok(true)) {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 loop {
-                    let now = self.text(&node, &interfaces).unwrap_or_default();
+                    let now = self.full_text(&node, &interfaces).unwrap_or_default();
                     if now == value {
                         return Ok(SetValue::Done(self.result_after_set(&node, "text")));
                     }
@@ -846,13 +862,6 @@ impl Tree {
                     std::thread::sleep(Duration::from_millis(30));
                 }
             }
-        }
-        if has("org.a11y.atspi.Value") {
-            bail!(
-                "{} {:?} takes a number, not {value:?}",
-                node.role,
-                node.name
-            );
         }
         if has("org.a11y.atspi.Text") || node.has_state(7) {
             return Ok(SetValue::NeedsTyping(TypingTarget { tree: self, node }));
@@ -888,9 +897,10 @@ impl TypingTarget<'_> {
         self.tree.grab_focus(&self.node)
     }
 
+    /// The whole text of the field, untruncated.
     pub fn text(&self) -> Option<String> {
         let interfaces = self.tree.interfaces(&self.node);
-        self.tree.text(&self.node, &interfaces)
+        self.tree.full_text(&self.node, &interfaces)
     }
 
     pub fn result(&self, how: &str) -> Value {

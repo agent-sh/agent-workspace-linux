@@ -341,6 +341,62 @@ fn session_app_id(value: &Value) -> bool {
     })
 }
 
+const POINTER_ACTIONS: &[&str] = &[
+    "click",
+    "double_click",
+    "right_click",
+    "move",
+    "drag",
+    "scroll",
+];
+
+fn stable_name(value: Option<&Value>) -> bool {
+    value.is_some_and(|value| {
+        value.as_str().is_some_and(|text| !text.is_empty()) && !session_app_id(value)
+    })
+}
+
+/// Does the step name a window, but only by ids that belong to one session
+/// (window_id, pid, generated app id)? Such a target is gone after saving.
+pub fn session_only_target(step: &Value) -> bool {
+    let window = step.get("window").filter(|window| window.is_object());
+    let get = |key: &str| {
+        window
+            .and_then(|window| window.get(key))
+            .or_else(|| step.get(key))
+    };
+    let named = |key: &str| get(key).is_some_and(|value| !value.is_null());
+    let stable = ["title_contains", "class_contains", "app_id", "app"]
+        .iter()
+        .any(|key| stable_name(get(key)));
+    let any = [
+        "window_id",
+        "pid",
+        "title_contains",
+        "class_contains",
+        "app_id",
+        "app",
+    ]
+    .iter()
+    .any(|key| named(key));
+    any && !stable
+}
+
+/// A pointer step with a window target uses window coordinates; without
+/// one it uses workspace coordinates. Losing the target would move its
+/// clicks, so such a step must name its window in a lasting way.
+fn check_coordinate_targets(steps: &[Value]) -> Result<()> {
+    for (index, step) in steps.iter().enumerate() {
+        let action = step.get("action").and_then(Value::as_str).unwrap_or("");
+        if POINTER_ACTIONS.contains(&action) && session_only_target(step) {
+            bail!(
+                "step {index} ({action}) uses coordinates relative to a window named only by window_id, pid or app id, which a new workspace will not have; add title_contains, class_contains or app (the launch name) to that step so the recipe clicks the same place"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Window ids, pids and generated app ids belong to one session; a recipe
 /// finds windows by title, class or launch name instead.
 pub fn portable(step: &Value) -> (Value, bool) {
@@ -525,6 +581,7 @@ pub fn save(
         }
         text_params = found.text_params;
     }
+    check_coordinate_targets(&recipe.steps)?;
     let mut stripped_session_ids = false;
     recipe.steps = recipe
         .steps
@@ -615,6 +672,36 @@ mod tests {
         assert_eq!(step, json!({"action": "key", "key": "Return"}));
         let (_, stripped) = portable(&json!({"action": "wait", "ms": 5}));
         assert!(!stripped);
+    }
+
+    #[test]
+    fn window_relative_steps_keep_a_lasting_target() {
+        assert!(session_only_target(
+            &json!({"action": "click", "x": 1, "y": 2, "window_id": "7"})
+        ));
+        assert!(session_only_target(
+            &json!({"action": "click", "window": {"pid": 9}, "app": "app-9"})
+        ));
+        assert!(!session_only_target(
+            &json!({"action": "click", "window_id": "7", "class_contains": "Gedit"})
+        ));
+        assert!(!session_only_target(
+            &json!({"action": "click", "app_id": "app-9", "app": "editor"})
+        ));
+        assert!(!session_only_target(
+            &json!({"action": "click", "x": 1, "y": 2})
+        ));
+        let error = check_coordinate_targets(&[
+            json!({"action": "key", "key": "a", "window_id": "7"}),
+            json!({"action": "drag", "x": 1, "y": 2, "to_x": 3, "to_y": 4, "window_id": "7"}),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(error.starts_with("step 1 (drag)"), "{error}");
+        assert!(check_coordinate_targets(&[
+            json!({"action": "click", "x": 1, "y": 2, "window_id": "7", "title_contains": "Editor"})
+        ])
+        .is_ok());
     }
 
     #[test]
