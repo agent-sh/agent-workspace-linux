@@ -33,7 +33,7 @@ pub struct GuardrailRule {
 
 pub fn guardrail_summary() -> GuardrailSummary {
     GuardrailSummary {
-        version: 15,
+        version: 16,
         agent_rules: vec![
             agent_rule(
                 "workspace_start",
@@ -69,6 +69,20 @@ pub fn guardrail_summary() -> GuardrailSummary {
                 "checkout, purchase, payment, order submission, and account changes stay blocked until separately approved",
                 "separate real-world action approval for checkout/account/payment changes",
                 "target_id from workspace_browser_targets when multiple pages exist",
+            ),
+            agent_rule(
+                "workspace_batch/recipe_run/workspace_ui_invoke/workspace_ui_set_value",
+                "steps run inside the workspace only while live control is active; live control is checked again before every batch step",
+                "launch steps outside a configured MCP app allowlist are rejected; a pause or read-only switch stops a batch before its next step",
+                "user approval for steps that act outside the workspace, such as sending mail or submitting an order",
+                "recordable=true only when the typed text may be stored in the event log",
+            ),
+            agent_rule(
+                "recipe_save/recipe_delete",
+                "recipe_list/recipe_get always; writes only while live control is active",
+                "recipe_delete without confirm=true is rejected; recipe_save does not overwrite without replace=true",
+                "user approval before deleting a recipe the user did not ask to remove",
+                "confirm=true for delete; replace=true to repair a recipe",
             ),
             agent_rule(
                 "workspace_open_viewer",
@@ -287,6 +301,28 @@ pub fn guardrail_summary() -> GuardrailSummary {
                 "Event logs do not store raw typed text, raw pasted text, or raw clipboard-set text.",
                 "workspace events or workspace_events",
                 "Sensitive text actions are recorded as metadata such as character counts.",
+            ),
+            rule(
+                "recordable-batch-steps",
+                "privacy",
+                &["workspace_batch", "recipe_run", "workspace_events", "recipe_save"],
+                "Batch and recipe steps are logged without their typed, pasted or set text; recipe_save from_events_since turns that text into required params.",
+                "recordable=true on workspace_batch or recipe_run",
+                "Stores each step's text in the workspace event log as given, so a recipe can replay it.",
+            ),
+            rule(
+                "workspace-accessibility-bus",
+                "scope",
+                &[
+                    "workspace_ui_tree",
+                    "workspace_ui_find",
+                    "workspace_ui_read",
+                    "workspace_ui_invoke",
+                    "workspace_ui_set_value",
+                ],
+                "Accessibility tools read and act through the workspace's own AT-SPI bus, never the user's desktop accessibility bus.",
+                "workspace start creates the bus and announces it to apps launched in the workspace",
+                "Only apps launched into the workspace are reachable.",
             ),
         ],
     }

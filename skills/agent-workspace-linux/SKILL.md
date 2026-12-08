@@ -88,7 +88,9 @@ Always orient before mutating.
 | Profiles | `profile_list`, `profile_get`, `profile_template`, `profile_put`, `profile_check` |
 | Start | `workspace_start`, `workspace_open_profile` |
 | Observe | `workspace_observe`, `workspace_screenshot`, `workspace_list_windows`, `workspace_active_window`, `workspace_read_app_log`, `workspace_events` |
-| Act | `workspace_launch_app`, `workspace_run_app`, `workspace_click`, `workspace_type_text`, `workspace_key`, `workspace_paste_text`, `workspace_focus_window`, `workspace_close_window` |
+| Act | `workspace_batch`, `workspace_launch_app`, `workspace_run_app`, `workspace_click`, `workspace_type_text`, `workspace_key`, `workspace_paste_text`, `workspace_focus_window`, `workspace_close_window` |
+| Accessibility | `workspace_ui_tree`, `workspace_ui_find`, `workspace_ui_read`, `workspace_ui_invoke`, `workspace_ui_set_value` |
+| Recipes | `recipe_list`, `recipe_get`, `recipe_run`, `recipe_save`, `recipe_delete` |
 | Browser | `workspace_open_browser`, `workspace_browser_targets`, `workspace_browser_snapshot`, `workspace_browser_navigate`, `workspace_browser_search_results`, `workspace_browser_click` |
 | Viewer/control | `mcp_control_state`, `mcp_control_update`, `workspace_open_viewer`, `workspace_list_viewers`, `workspace_close_viewer` |
 | Teardown | `workspace_stop`, `workspace_kill_app`, `workspace_cleanup_stale` |
@@ -150,6 +152,36 @@ sockets and temporary files remain private.
 Skip unless: each step's precondition is visible in the previous tool result
 (workspace id, app id, target window, browser target, or explicit user approval).
 
+## Work In Batches And Keep Recipes
+
+Check `recipe_list` once at the start of a task. A recipe whose `use_when`
+matches the request turns the job into one `recipe_run` with its params; check
+the result against its `check`.
+
+Otherwise work in rounds: look once (`workspace_observe` or `workspace_ui_tree`),
+plan the 3-15 steps you are sure of, run them with `workspace_batch`, and look
+at the one screenshot it returns. Steps are objects with an `action`: click,
+double_click, right_click, move, drag, scroll, key (with `modifiers`), keys,
+type, paste, set_text, wait, wait_window, wait_window_gone, focus_window,
+move_window, resize_window, maximize_window, close_window, launch, ui_find,
+ui_invoke, ui_set_value, ui_read, ui_focus, ui_wait and screenshot. Target
+windows by `title_contains`, `class_contains` or `app` (the launch name);
+keyboard and ui steps without a target use the previous step's window.
+
+Prefer accessibility for GTK and Qt apps: `workspace_ui_find` by name or role,
+then `workspace_ui_invoke` to press and `workspace_ui_set_value` to fill a
+field. It reads the text back and needs no coordinates. xterm and other plain X11
+apps have no tree; use clicks and keys there.
+
+After a job of two or more rounds that the user may ask for again, save it:
+`recipe_save` with `from_events_since` set to the batch's `events_since`, a
+`use_when` in the user's words and `{{params}}` for values that change. Typed
+text is not logged unless the batch had `recordable=true`; `recipe_save` then
+makes it params `text_1`, `text_2`, ... When a recipe fails, finish the job
+step by step and repair it with `recipe_save` `replace=true`.
+
+Skip unless: the task drives a GUI app in the workspace.
+
 ## Browser Tasks
 
 Use the workspace-owned browser over its loopback DevTools endpoint. Start with
@@ -196,8 +228,8 @@ Task: "QA the settings dialog of myapp."
 3. `workspace_start` with `ack_hidden_workspace=true` and purpose
    `"QA myapp settings"`.
 4. `workspace_launch_app` with the app command.
-5. `workspace_observe` to find the window.
-6. `workspace_click` / `workspace_type_text` to exercise Settings.
+5. `workspace_observe` and `workspace_ui_tree` to find the window and its controls.
+6. `workspace_batch` with ui_invoke / ui_set_value / click / type steps to exercise Settings.
 7. `workspace_screenshot` and `workspace_read_app_log` for evidence.
 8. `workspace_stop`.
 

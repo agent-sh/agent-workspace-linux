@@ -5,8 +5,10 @@ use mimalloc::MiMalloc;
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+mod actions;
 mod agent;
 mod approval;
+mod atspi;
 mod browser;
 mod control;
 mod desktop;
@@ -14,6 +16,7 @@ mod guardrails;
 mod launch;
 mod permissions;
 mod profile;
+mod recipes;
 mod server;
 mod session;
 mod viewer;
