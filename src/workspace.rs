@@ -271,6 +271,9 @@ pub struct WorkspaceStatus {
     /// compositor has them now. `width` and `height` then span all of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<WorkspaceOutput>,
+    /// The outputs the session was started with beside its first one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requested_outputs: Vec<crate::session::OutputSpec>,
     /// Whether the session runs its own PipeWire and xdg-desktop-portal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub portal: bool,
@@ -1729,7 +1732,6 @@ fn cleanup_stale_workspace_processes(
         dry_run,
         &mut actions,
     );
-
     let daemon_pid = recorded_process(
         manifest.daemon_pid,
         recorded,
@@ -3400,6 +3402,7 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
             width: options.width,
             height: options.height,
             outputs: session.outputs(),
+            requested_outputs: options.extras.outputs.clone(),
             portal: options.extras.portal,
             runtime_dir: options.runtime_dir,
             socket_path: options.socket_path,
@@ -3688,6 +3691,11 @@ fn workspace_start_preview(options: WorkspaceStartOptions) -> Result<WorkspaceSt
     let session_mismatch = running_status
         .as_ref()
         .is_some_and(|status| !status.session.matches(options.session));
+    let extras_mismatch = running_status
+        .as_ref()
+        .filter(|_| !session_mismatch)
+        .and_then(|status| extras_mismatch_message(&id, &options.extras, status));
+    let session_mismatch = session_mismatch || extras_mismatch.is_some();
     options.session.validate()?;
     options.extras.validate(options.session)?;
     let socket_path = workspace_socket_path(&id);
@@ -3706,7 +3714,9 @@ fn workspace_start_preview(options: WorkspaceStartOptions) -> Result<WorkspaceSt
     let ok_to_start =
         !session_mismatch && (already_running || (runtime_ready && !missing_hidden_workspace_ack));
     let would_start = !already_running && ok_to_start;
-    let message = if session_mismatch {
+    let message = if let Some(message) = extras_mismatch {
+        message
+    } else if session_mismatch {
         session_mismatch_message(
             &id,
             &options.session,
@@ -3773,6 +3783,26 @@ fn session_mismatch_message(id: &str, requested: &SessionSpec, existing: &Sessio
     )
 }
 
+/// A running workspace keeps the outputs and portal it was started with. A
+/// start that asks for others would otherwise get that workspace back as if
+/// it had what was asked for.
+fn extras_mismatch_message(
+    id: &str,
+    requested: &SessionExtras,
+    status: &WorkspaceStatus,
+) -> Option<String> {
+    let running = SessionExtras {
+        outputs: status.requested_outputs.clone(),
+        portal: status.portal,
+    };
+    (running != *requested).then(|| {
+        format!(
+            "workspace {id:?} is already running with {running}; the request for {requested} \
+             differs. Stop it first or start another id"
+        )
+    })
+}
+
 fn ensure_session_matches(id: &str, requested: &SessionSpec, existing: &SessionSpec) -> Result<()> {
     if !requested.matches(*existing) {
         bail!("{}", session_mismatch_message(id, requested, existing));
@@ -3790,6 +3820,9 @@ fn prepare_workspace_start(options: WorkspaceStartOptions) -> Result<WorkspaceSt
     let purpose = normalize_workspace_purpose(options.purpose)?;
     if let Ok(status) = status_workspace(&id) {
         ensure_session_matches(&id, &options.session, &status.session)?;
+        if let Some(message) = extras_mismatch_message(&id, &options.extras, &status) {
+            bail!("{message}");
+        }
         return Ok(WorkspaceStartPlan::AlreadyRunning(status));
     }
     if !options.user_acknowledged_hidden_workspace {
@@ -10014,6 +10047,51 @@ mod tests {
     }
 
     #[test]
+    fn extras_of_a_running_workspace_must_match_a_new_start() {
+        let mut status = status_with_profile_defaults();
+        let output: crate::session::OutputSpec = "1280x1920@1.5".parse().unwrap();
+        let none = SessionExtras::default();
+        assert_eq!(extras_mismatch_message("qa-ws", &none, &status), None);
+        let both = SessionExtras {
+            outputs: vec![output],
+            portal: true,
+        };
+        let message = extras_mismatch_message("qa-ws", &both, &status).expect("mismatch");
+        assert_eq!(
+            message,
+            "workspace \"qa-ws\" is already running with no extra outputs and no portal; the \
+             request for extra outputs 1280x1920@1.5 and the portal differs. Stop it first or \
+             start another id"
+        );
+        status.requested_outputs = vec![output];
+        status.portal = true;
+        assert_eq!(extras_mismatch_message("qa-ws", &both, &status), None);
+        // What the compositor has now does not matter, only what was asked.
+        status.outputs.clear();
+        assert_eq!(extras_mismatch_message("qa-ws", &both, &status), None);
+        for different in [
+            none,
+            SessionExtras {
+                outputs: vec![output],
+                portal: false,
+            },
+            SessionExtras {
+                outputs: vec!["800x600".parse().unwrap()],
+                portal: true,
+            },
+            SessionExtras {
+                outputs: vec![output, output],
+                portal: true,
+            },
+        ] {
+            assert!(
+                extras_mismatch_message("qa-ws", &different, &status).is_some(),
+                "{different}"
+            );
+        }
+    }
+
+    #[test]
     fn the_cleanup_lock_refuses_a_planted_link_or_shared_root() {
         let scratch = clean_after_scratch("clean-lock");
         let runtime = |root: &Path| root.join("agent-workspace-linux").join("ws");
@@ -10150,6 +10228,7 @@ mod tests {
             width: 1280,
             height: 720,
             outputs: Vec::new(),
+            requested_outputs: Vec::new(),
             portal: false,
             runtime_dir: PathBuf::from("/tmp/qa-ws"),
             socket_path: PathBuf::from("/tmp/qa-ws/control.sock"),

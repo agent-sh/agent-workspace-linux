@@ -352,6 +352,27 @@ pub struct SessionExtras {
     pub portal: bool,
 }
 
+/// As a message names them: "extra outputs 1280x1920@1.5 and the portal".
+impl fmt::Display for SessionExtras {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.outputs.is_empty() {
+            formatter.write_str("no extra outputs")?;
+        } else {
+            let outputs = self
+                .outputs
+                .iter()
+                .map(OutputSpec::to_string)
+                .collect::<Vec<_>>();
+            write!(formatter, "extra outputs {}", outputs.join(", "))?;
+        }
+        formatter.write_str(if self.portal {
+            " and the portal"
+        } else {
+            " and no portal"
+        })
+    }
+}
+
 impl SessionExtras {
     pub fn is_empty(&self) -> bool {
         self.outputs.is_empty() && !self.portal

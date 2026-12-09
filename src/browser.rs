@@ -3342,6 +3342,7 @@ mod tests {
             width: 1280,
             height: 720,
             outputs: Vec::new(),
+            requested_outputs: Vec::new(),
             portal: false,
             runtime_dir: PathBuf::from("/tmp/browser-dogfood"),
             socket_path: PathBuf::from("/tmp/browser-dogfood/control.sock"),
