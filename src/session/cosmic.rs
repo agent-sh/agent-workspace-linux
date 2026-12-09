@@ -1062,6 +1062,21 @@ fn check_outputs(requested: &[(u32, u32, f64)], outputs: &[WorkspaceOutput]) -> 
     Ok(())
 }
 
+/// The outputs the compositor has now and the size of the workspace they
+/// span, for a session with more than one: what `status` reports and input
+/// converts with.
+pub(crate) fn current_outputs(runtime: &Path) -> Result<(u32, u32, Vec<WorkspaceOutput>)> {
+    let snapshot = control(runtime, "snapshot", &json!({}))?;
+    let outputs: Vec<WorkspaceOutput> = serde_json::from_value(snapshot["outputs"].clone())
+        .context("COSMIC outputs unavailable")?;
+    let size = |name: &str| {
+        snapshot[name]
+            .as_u64()
+            .with_context(|| format!("COSMIC {name} unavailable"))
+    };
+    Ok((size("width")? as u32, size("height")? as u32, outputs))
+}
+
 pub(crate) fn cleanup_stale_processes(pid: Option<u32>, dry_run: bool, actions: &mut Vec<String>) {
     if let Some(pid) = pid {
         cleanup_stale_process_pid(

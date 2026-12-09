@@ -1,5 +1,7 @@
 //! Native COSMIC protocol client. Called only in a deadline-bound helper process.
 //! Explicit socket paths prevent fallback to any host desktop.
+use super::cosmic_layout::{logical_size, Layout};
+use crate::workspace::WorkspaceOutput;
 use anyhow::{bail, Context, Result};
 use cosmic_client_toolkit::{
     screencopy::{
@@ -58,13 +60,6 @@ struct Screen {
 /// WINIT-2 before WINIT-10: shorter names first, then by name.
 fn output_order(a: &str, b: &str) -> std::cmp::Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(b))
-}
-/// Size of an output in the compositor's logical layout, rounded as COSMIC does.
-pub(crate) fn logical_size(mode: (i32, i32), scale: f64) -> (i32, i32) {
-    (
-        (f64::from(mode.0) / scale).round() as i32,
-        (f64::from(mode.1) / scale).round() as i32,
-    )
 }
 /// The output a window is on: the one holding its centre, else the first one
 /// that reports it. `geometries` has one entry per output, in output order.
@@ -456,20 +451,33 @@ pub(crate) fn run(socket: &Path, operation: &str, args: &Value) -> Result<Value>
             .iter()
             .map(|s| logical_size(s.mode, s.scale))
             .collect::<Vec<_>>();
+        let outputs = screens
+            .iter()
+            .map(|s| WorkspaceOutput {
+                name: s.name.clone(),
+                x: s.origin,
+                y: 0,
+                width: s.mode.0 as u32,
+                height: s.mode.1 as u32,
+                scale: s.scale,
+                logical_x: s.position.0,
+                logical_y: s.position.1,
+            })
+            .collect::<Vec<_>>();
+        let layout = Layout::new(outputs.clone())?;
         let windows=state.windows.toplevels().map(|w|->Result<Value>{
             let geometries = screens
                 .iter()
                 .map(|s| w.geometry.get(&s.output).map(|g| (g.x, g.y, g.width, g.height)))
                 .collect::<Vec<_>>();
             let index = window_screen(&geometries, &sizes).context("COSMIC window geometry not ready")?;
+            // COSMIC reports a window relative to the output it is on;
+            // `logical` is where that is in the whole layout.
             let (screen, g) = (&screens[index], geometries[index].unwrap());
-            let scale = screen.scale;
-            Ok(json!({"id":w.identifier,"title":w.title,"app_id":null,"pid":null,"wm_class":w.app_id,"wm_instance":w.app_id,"visible":!w.state.contains(&WindowState::Minimized),"focused":w.state.contains(&WindowState::Activated),"geometry":{"x":screen.origin+(f64::from(g.0)*scale).round() as i32,"y":(f64::from(g.1)*scale).round() as i32,"width":(f64::from(g.2)*scale).round() as u32,"height":(f64::from(g.3)*scale).round() as u32,"screen":index}}))
+            let logical = (screen.position.0 + g.0, screen.position.1 + g.1, g.2, g.3);
+            let (x, y, width, height) = layout.window_geometry(logical, index);
+            Ok(json!({"id":w.identifier,"title":w.title,"app_id":null,"pid":null,"wm_class":w.app_id,"wm_instance":w.app_id,"visible":!w.state.contains(&WindowState::Minimized),"focused":w.state.contains(&WindowState::Activated),"geometry":{"x":x,"y":y,"width":width,"height":height,"screen":index},"logical":{"x":logical.0,"y":logical.1,"width":logical.2,"height":logical.3}}))
         }).collect::<Result<Vec<_>>>()?;
-        let outputs = screens
-            .iter()
-            .map(|s| json!({"name":s.name,"x":s.origin,"y":0,"width":s.mode.0,"height":s.mode.1,"scale":s.scale,"logical_x":s.position.0,"logical_y":s.position.1}))
-            .collect::<Vec<_>>();
         return Ok(
             json!({"width":canvas.0,"height":canvas.1,"scale":scale,"outputs":outputs,"windows":windows,"capabilities":state.capabilities}),
         );
@@ -667,20 +675,13 @@ fn capture(
 
 #[cfg(test)]
 mod tests {
-    use super::{logical_size, output_order, window_screen};
+    use super::{output_order, window_screen};
 
     #[test]
     fn outputs_order_by_number_not_by_text() {
         let mut names = vec!["WINIT-10", "WINIT-2", "WINIT-0", "WINIT-1"];
         names.sort_by(|a, b| output_order(a, b));
         assert_eq!(names, ["WINIT-0", "WINIT-1", "WINIT-2", "WINIT-10"]);
-    }
-
-    #[test]
-    fn logical_sizes_round_like_the_compositor() {
-        assert_eq!(logical_size((3840, 2160), 2.0), (1920, 1080));
-        assert_eq!(logical_size((1280, 1920), 1.5), (853, 1280));
-        assert_eq!(logical_size((1600, 1000), 1.5), (1067, 667));
     }
 
     #[test]

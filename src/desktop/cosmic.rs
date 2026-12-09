@@ -1,13 +1,16 @@
 //! COSMIC native desktop control. Geometry and confirmations come from the compositor.
-use super::{resolve_screenshot_path, resolve_window_screenshot_path, DesktopControl};
+use super::{
+    cosmic_layout::{Hold, Layout, LogicalRect},
+    resolve_screenshot_path, resolve_window_screenshot_path, DesktopControl,
+};
 use crate::{
     session::cosmic::{configure_process_environment, control, x11_keyboard_focus},
     workspace::{
         validate_click_options, validate_clipboard_text, validate_scroll_options,
         validate_window_size_for_workspace, validate_workspace_coordinates,
-        workspace_screenshot_result, ScrollDirection, WorkspaceClipboard, WorkspaceOutput,
-        WorkspacePointer, WorkspaceScreenshot, WorkspaceScreenshotSource,
-        WorkspaceScreenshotTarget, WorkspaceStatus, WorkspaceWindow,
+        workspace_screenshot_result, ScrollDirection, WorkspaceClipboard, WorkspacePointer,
+        WorkspaceScreenshot, WorkspaceScreenshotSource, WorkspaceScreenshotTarget, WorkspaceStatus,
+        WorkspaceWindow,
     },
 };
 use anyhow::{bail, Context, Result};
@@ -36,13 +39,58 @@ impl<'a> CosmicDesktopControl<'a> {
         self.call("input", Value::Array(actions))?;
         Ok(())
     }
-    /// The compositor's logical position of a workspace pixel.
-    fn logical(&self, x: i32, y: i32) -> Result<(f64, f64)> {
-        logical_point(&self.status.outputs, self.status.session.scale, x, y)
+    /// The outputs as the compositor has them now, from `snapshot`: the same
+    /// ones screenshots, window geometry and the pointer are built from. A
+    /// session started with one output lists none and is the whole workspace
+    /// at the session scale.
+    fn layout_of(&self, snapshot: &Value) -> Result<Layout> {
+        if self.status.outputs.is_empty() {
+            return Layout::single(
+                self.status.width,
+                self.status.height,
+                self.status.session.scale,
+            );
+        }
+        Layout::new(
+            serde_json::from_value(snapshot["outputs"].clone())
+                .context("COSMIC outputs unavailable")?,
+        )
+    }
+    fn layout(&self) -> Result<Layout> {
+        if self.status.outputs.is_empty() {
+            return self.layout_of(&Value::Null);
+        }
+        self.layout_of(&self.snapshot()?)
     }
     fn motion(&self, x: i32, y: i32) -> Result<Value> {
-        let (x, y) = self.logical(x, y)?;
+        let (x, y) = self.layout()?.pointer(x, y)?;
         Ok(json!({"kind":"motion","x":x,"y":y}))
+    }
+    /// The layout, where window `id` is in it, and the output it is on.
+    fn window_in_layout(&self, id: &str) -> Result<(Layout, LogicalRect, usize)> {
+        let snapshot = self.snapshot()?;
+        let window = snapshot["windows"]
+            .as_array()
+            .context("invalid COSMIC windows")?
+            .iter()
+            .find(|w| w["id"] == id)
+            .context("COSMIC window no longer exists")?;
+        let part = |name: &str| {
+            window["logical"][name]
+                .as_f64()
+                .context("COSMIC window position unavailable")
+        };
+        let rect = (part("x")?, part("y")?, part("width")?, part("height")?);
+        let on = window["geometry"]["screen"]
+            .as_u64()
+            .context("COSMIC window output unavailable")? as usize;
+        // A session started with one output has one whatever the index.
+        let on = if self.status.outputs.is_empty() {
+            0
+        } else {
+            on
+        };
+        Ok((self.layout_of(&snapshot)?, rect, on))
     }
     fn wait_window(
         &self,
@@ -121,7 +169,13 @@ impl<'a> CosmicDesktopControl<'a> {
     fn gesture(&self, fx: i32, fy: i32, tx: i32, ty: i32, button: u8, logo: bool) -> Result<()> {
         validate_workspace_coordinates(self.status, fx, fy, "drag start")?;
         validate_workspace_coordinates(self.status, tx, ty, "drag end")?;
-        self.logical_gesture(self.logical(fx, fy)?, self.logical(tx, ty)?, button, logo)
+        let layout = self.layout()?;
+        self.logical_gesture(
+            layout.pointer(fx, fy)?,
+            layout.pointer(tx, ty)?,
+            button,
+            logo,
+        )
     }
     fn logical_gesture(
         &self,
@@ -213,69 +267,67 @@ impl DesktopControl for CosmicDesktopControl<'_> {
     }
     fn move_window(&self, id: &str, x: i32, y: i32) -> Result<WorkspaceWindow> {
         self.focus_window(id)?;
-        let g = self.window_info(id)?.geometry;
-        // Super+drag can grab any point of the window; pick one whose start
-        // and end both stay on screen, so every reachable target is accepted.
-        let ox = grab_offset(g.x, x, g.width, self.status.width)
+        let (layout, (left, top, width, height), on) = self.window_in_layout(id)?;
+        // A drag moves the window by the pointer's logical distance, and a
+        // pixel is a different logical distance on each output: work in
+        // logical units, with the corner converted by the output it is asked
+        // to be on.
+        let (target, destination) = layout.corner(x, y);
+        // Super+drag can grab any point of the window that its output shows.
+        // COSMIC puts the dropped window on the output under the pointer and
+        // draws it only there, so the pointer ends on the corner's output.
+        let hold = layout
+            .hold(
+                (left, top),
+                target,
+                (width, height),
+                Hold::Anywhere,
+                (on, Some(destination)),
+            )
             .context("COSMIC can only move a window to where part of it stays on screen")?;
-        let oy = grab_offset(g.y, y, g.height, self.status.height)
-            .context("COSMIC can only move a window to where part of it stays on screen")?;
-        if self.status.outputs.is_empty() {
-            self.gesture(g.x + ox, g.y + oy, x + ox, y + oy, 1, true)?;
-        } else {
-            // A drag moves the window by the pointer's logical distance, and
-            // a pixel is a different logical distance on each output. Aim the
-            // pointer so the window's corner lands on the requested pixel.
-            let (from, to) = cross_output_drag(&self.status.outputs, (g.x, g.y), (x, y), (ox, oy))?;
-            self.logical_gesture(from, to, 1, true)?;
-        }
+        self.logical_gesture(
+            (left + hold.0, top + hold.1),
+            (target.0 + hold.0, target.1 + hold.1),
+            1,
+            true,
+        )?;
         self.wait_window(id, "move", |w| {
-            (w["geometry"]["x"].as_i64().unwrap_or(i64::MAX) - x as i64).abs() <= 1
-                && (w["geometry"]["y"].as_i64().unwrap_or(i64::MAX) - y as i64).abs() <= 1
+            near(&w["logical"]["x"], target.0)
+                && near(&w["logical"]["y"], target.1)
+                && w["geometry"]["screen"] == destination
         })
     }
     fn resize_window(&self, id: &str, width: u32, height: u32) -> Result<WorkspaceWindow> {
         validate_window_size_for_workspace(self.status, width, height)?;
         self.focus_window(id)?;
-        let g = self.window_info(id)?.geometry;
-        let scale = self
-            .status
-            .outputs
-            .iter()
-            .map(|o| o.scale)
-            .fold(self.status.session.scale, f64::max);
-        let inset = scale.ceil() as i32 + 1;
-        let fx = g.x + g.width as i32 - inset;
-        let fy = g.y + g.height as i32 - inset;
-        let (tx, ty) = (
-            fx + width as i32 - g.width as i32,
-            fy + height as i32 - g.height as i32,
+        let (layout, (left, top, from_width, from_height), on) = self.window_in_layout(id)?;
+        // The size asked for is in the pixels of the window's output. The
+        // drag is that distance in logical units, wherever the pointer ends.
+        let scale = layout.scale(on);
+        let (to_width, to_height) = (
+            (f64::from(width) / scale).round(),
+            (f64::from(height) / scale).round(),
         );
-        if tx < 0 || ty < 0 || tx as u32 >= self.status.width || ty as u32 >= self.status.height {
-            bail!(
-                "COSMIC resizes by dragging the bottom-right corner, which would end off screen \
-                 at {tx},{ty}; move the window so a {width}x{height} window fits first"
-            );
-        }
-        self.gesture(
-            fx,
-            fy,
-            fx + width as i32 - g.width as i32,
-            fy + height as i32 - g.height as i32,
-            3,
-            true,
-        )?;
+        let grow = (to_width - from_width, to_height - from_height);
+        let hold = layout
+            .hold(
+                (left, top),
+                (left + grow.0, top + grow.1),
+                (from_width, from_height),
+                Hold::BottomRight,
+                (on, None),
+            )
+            .with_context(|| {
+                format!(
+                    "COSMIC resizes by dragging the window's bottom-right quarter, which would \
+                     start or end off screen; move the window so a {width}x{height} window fits \
+                     first"
+                )
+            })?;
+        let from = (left + hold.0, top + hold.1);
+        self.logical_gesture(from, (from.0 + grow.0, from.1 + grow.1), 3, true)?;
         self.wait_window(id, "resize", |w| {
-            w["geometry"]["width"]
-                .as_u64()
-                .unwrap_or(0)
-                .abs_diff(width as u64)
-                <= 1
-                && w["geometry"]["height"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .abs_diff(height as u64)
-                    <= 1
+            near(&w["logical"]["width"], to_width) && near(&w["logical"]["height"], to_height)
         })
     }
     fn raise_window(&self, id: &str) -> Result<WorkspaceWindow> {
@@ -424,50 +476,11 @@ pub(crate) fn x11_focus_probe() -> Result<Value> {
     let focus = connection.get_input_focus()?.reply()?.focus;
     Ok(json!({"x11": focus > 1 && focus != root, "window": focus}))
 }
-/// The output holding a workspace pixel.
-fn output_at(outputs: &[WorkspaceOutput], x: i32, y: i32) -> Result<&WorkspaceOutput> {
-    outputs
-        .iter()
-        .find(|o| {
-            (o.x..o.x + o.width as i32).contains(&x) && (o.y..o.y + o.height as i32).contains(&y)
-        })
-        .with_context(|| format!("workspace point {x},{y} is on no output"))
-}
-
-/// Where a workspace pixel is in the compositor's logical layout. A session
-/// with one output lists none and uses the session scale.
-fn logical_point(outputs: &[WorkspaceOutput], scale: f64, x: i32, y: i32) -> Result<(f64, f64)> {
-    if outputs.is_empty() {
-        return Ok((f64::from(x) / scale, f64::from(y) / scale));
-    }
-    let output = output_at(outputs, x, y)?;
-    Ok((
-        f64::from(output.logical_x) + f64::from(x - output.x) / output.scale,
-        f64::from(output.logical_y) + f64::from(y - output.y) / output.scale,
-    ))
-}
-
-/// Logical pointer positions that drag a window from `window` to `target`
-/// (workspace pixels of its top-left corner), holding it `grab` pixels in.
-fn cross_output_drag(
-    outputs: &[WorkspaceOutput],
-    window: (i32, i32),
-    target: (i32, i32),
-    grab: (i32, i32),
-) -> Result<((f64, f64), (f64, f64))> {
-    let source = output_at(outputs, window.0 + grab.0, window.1 + grab.1)?;
-    let from = logical_point(outputs, 1.0, window.0 + grab.0, window.1 + grab.1)?;
-    let destination = output_at(outputs, target.0 + grab.0, target.1 + grab.1)?;
-    // The grab stays the same logical distance into the window on any output.
-    let hold = (
-        f64::from(grab.0) / source.scale,
-        f64::from(grab.1) / source.scale,
-    );
-    let corner = (
-        f64::from(destination.logical_x) + f64::from(target.0 - destination.x) / destination.scale,
-        f64::from(destination.logical_y) + f64::from(target.1 - destination.y) / destination.scale,
-    );
-    Ok((from, (corner.0 + hold.0, corner.1 + hold.1)))
+/// Whether a logical coordinate COSMIC reports is the one a drag aimed for.
+fn near(reported: &Value, target: f64) -> bool {
+    reported
+        .as_f64()
+        .is_some_and(|value| (value - target).abs() <= 0.75)
 }
 
 fn button_code(button: u8) -> Result<u32> {
@@ -476,100 +489,5 @@ fn button_code(button: u8) -> Result<u32> {
         2 => Ok(274),
         3 => Ok(273),
         _ => bail!("COSMIC pointer button must be 1, 2 or 3"),
-    }
-}
-
-/// An offset into a window of `size` pixels such that the window's point at
-/// that offset is on a screen of `screen` pixels both at `from` and at `to`.
-fn grab_offset(from: i32, to: i32, size: u32, screen: u32) -> Option<i32> {
-    let low = 0.max(-from).max(-to);
-    let high = (size as i32)
-        .min(screen as i32 - from)
-        .min(screen as i32 - to);
-    (low < high).then(|| low + (high - low) / 2)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{cross_output_drag, logical_point};
-    use crate::workspace::WorkspaceOutput;
-
-    /// Issue 545's layout: 3840x2160 at scale 2 beside 1280x1920 at scale 1.5.
-    fn outputs() -> Vec<WorkspaceOutput> {
-        vec![
-            WorkspaceOutput {
-                name: "WINIT-0".into(),
-                x: 0,
-                y: 0,
-                width: 3840,
-                height: 2160,
-                scale: 2.0,
-                logical_x: 0,
-                logical_y: 0,
-            },
-            WorkspaceOutput {
-                name: "WINIT-1".into(),
-                x: 3840,
-                y: 0,
-                width: 1280,
-                height: 1920,
-                scale: 1.5,
-                logical_x: 1920,
-                logical_y: 0,
-            },
-        ]
-    }
-
-    #[test]
-    fn one_output_divides_by_the_session_scale() {
-        assert_eq!(logical_point(&[], 1.5, 600, 450).unwrap(), (400.0, 300.0));
-    }
-
-    #[test]
-    fn each_output_converts_pixels_with_its_own_scale() {
-        let outputs = outputs();
-        assert_eq!(
-            logical_point(&outputs, 2.0, 3838, 2158).unwrap(),
-            (1919.0, 1079.0)
-        );
-        // The first pixel of the second output is its logical origin.
-        assert_eq!(
-            logical_point(&outputs, 2.0, 3840, 0).unwrap(),
-            (1920.0, 0.0)
-        );
-        assert_eq!(
-            logical_point(&outputs, 2.0, 3840 + 300, 150).unwrap(),
-            (2120.0, 100.0)
-        );
-        // Below the shorter output there is no screen.
-        assert!(logical_point(&outputs, 2.0, 4000, 2000).is_err());
-        assert!(logical_point(&outputs, 2.0, 5120, 0).is_err());
-    }
-
-    #[test]
-    fn a_drag_across_outputs_lands_the_window_corner_on_the_target_pixel() {
-        let outputs = outputs();
-        // Window at 200,100 on the first output, held 100,40 pixels in, moved
-        // so its corner is 300,150 pixels into the second output.
-        let (from, to) =
-            cross_output_drag(&outputs, (200, 100), (3840 + 300, 150), (100, 40)).unwrap();
-        assert_eq!(from, (150.0, 70.0));
-        // The hold is 50,20 logical; the corner is at logical 2120,100.
-        assert_eq!(to, (2170.0, 120.0));
-        // Within one output this is the plain pixel drag.
-        let (from, to) = cross_output_drag(&outputs, (200, 100), (600, 300), (100, 40)).unwrap();
-        assert_eq!((from, to), ((150.0, 70.0), (350.0, 170.0)));
-    }
-
-    #[test]
-    fn grab_offsets_keep_both_drag_ends_on_screen() {
-        // A wide window moved right: its centre would leave the screen.
-        let ox = super::grab_offset(100, 900, 600, 1200).expect("reachable");
-        assert!((0..600).contains(&ox) && 100 + ox < 1200 && 900 + ox < 1200);
-        // Moving partly above the screen still works from a lower point.
-        let oy = super::grab_offset(50, -100, 400, 900).expect("reachable");
-        assert!(-100 + oy >= 0 && 50 + oy < 900);
-        // No point of the window would stay on screen.
-        assert_eq!(super::grab_offset(0, 1300, 100, 1200), None);
     }
 }

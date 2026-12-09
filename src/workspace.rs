@@ -267,8 +267,8 @@ pub struct WorkspaceStatus {
     pub display: String,
     pub width: u32,
     pub height: u32,
-    /// The outputs of a session with more than one, left to right. `width` and
-    /// `height` then span all of them.
+    /// The outputs of a session with more than one, left to right, as the
+    /// compositor has them now. `width` and `height` then span all of them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<WorkspaceOutput>,
     /// Whether the session runs its own PipeWire and xdg-desktop-portal.
@@ -3518,6 +3518,24 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
     Ok(())
 }
 
+/// A session with several outputs reports them as the compositor has them
+/// now, the same ones screenshots, window geometry and input use. A read that
+/// fails keeps the last known layout.
+fn refresh_session_outputs(status: &mut WorkspaceStatus) {
+    if status.session.backend != SessionBackend::Cosmic || status.outputs.is_empty() {
+        return;
+    }
+    if let Ok((width, height, outputs)) =
+        crate::session::cosmic::current_outputs(&status.runtime_dir)
+    {
+        if !outputs.is_empty() {
+            status.width = width;
+            status.height = height;
+            status.outputs = outputs;
+        }
+    }
+}
+
 /// Held while a runtime directory is created and recorded, and while a timer
 /// checks and removes one. The file sits beside the workspace directory, so
 /// removing that directory cannot take the lock with it.
@@ -4808,6 +4826,7 @@ fn handle_request(
             (response, false)
         }
         IpcRequest::Status => {
+            refresh_session_outputs(&mut state.status);
             let mut response = response_with_status(true, "workspace is running", &state.status);
             response.status = Some(state.status.clone());
             response.apps = Some(state.status.apps.clone());
