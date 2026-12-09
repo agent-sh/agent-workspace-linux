@@ -7,12 +7,12 @@ use anyhow::{bail, Context as AnyhowContext, Result};
 use gpui::{
     div, img, layer_shell::Anchor, layer_shell::KeyboardInteractivity, layer_shell::Layer,
     layer_shell::LayerShellOptions, point, prelude::*, px, rgb, rgba, size, AnyElement, App,
-    Bounds, ClickEvent, Context, CursorStyle, DevicePixels, Div, DivFrameState, Element, ElementId,
-    FocusHandle, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement, IntoElement,
-    KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    ParentElement, Pixels, Point, Render, RenderImage, ResizeEdge, ScrollDelta, ScrollEvent,
-    SharedString, Size, Stateful, Styled, Task, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions,
+    AsyncApp, Bounds, ClickEvent, Context, CursorStyle, DevicePixels, Div, DivFrameState, Element,
+    ElementId, FocusHandle, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
+    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ResizeEdge, ScrollDelta,
+    ScrollEvent, SharedString, Size, Stateful, Styled, Task, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 use gpui_platform::application;
 use image::{Frame, ImageBuffer};
@@ -3641,70 +3641,73 @@ pub fn run(options: ViewerOptions) -> Result<()> {
                 include_bytes!("../assets/fonts/InterVariable.ttf").as_slice(),
             )])
             .expect("failed to load the bundled Inter typeface");
-        if backend == ViewerBackend::X11Popup {
-            let popup_options = options.clone();
-            cx.open_window(
-                x11_window_options(cx),
-                move |window, cx| {
-                    window.set_app_id(VIEWER_APP_ID);
-                    window.observe_window_appearance(|window, _cx| window.refresh()).detach();
-                    cx.new(|cx| AgentWorkspaceViewer::new(popup_options.clone(), cx))
-                },
-            )
-            .expect("failed to open agent workspace viewer");
-            spawn_x11_overlay_hint_task(options.always_on_top);
-            return;
-        }
-
-        if !options.always_on_top {
-            let normal_options = options.clone();
-            cx.open_window(normal_window_options(cx), move |window, cx| {
-                window.set_app_id(VIEWER_APP_ID);
-                    window.observe_window_appearance(|window, _cx| window.refresh()).detach();
-                cx.new(|cx| AgentWorkspaceViewer::new(normal_options.clone(), cx))
-            })
-            .expect("failed to open agent workspace viewer");
-            return;
-        }
-
-        let layer_options = options.clone();
-        if let Err(error) = cx.open_window(layer_shell_window_options(options.input_forwarding), move |window, cx| {
-            window.set_app_id(VIEWER_APP_ID);
-                    window.observe_window_appearance(|window, _cx| window.refresh()).detach();
-            cx.new(|cx| AgentWorkspaceViewer::new(layer_options.clone(), cx))
-        }) {
-            match maybe_spawn_x11_replacement(&options) {
-                Ok(true) => {
-                    eprintln!(
-                        "layer-shell overlay unavailable ({error}); relaunched viewer through X11"
-                    );
-                    cx.quit();
-                    return;
-                }
-                Ok(false) => {}
-                Err(relaunch_error) => {
-                    eprintln!(
-                        "layer-shell overlay unavailable ({error}); X11 relaunch failed: {relaunch_error}"
-                    );
-                }
-            }
-            eprintln!(
-                "layer-shell overlay unavailable ({error}); falling back to undecorated popup"
-            );
-            let fallback_options = options.clone();
-            cx.open_window(
-                x11_window_options(cx),
-                move |window, cx| {
-                    window.set_app_id(VIEWER_APP_ID);
-                    window.observe_window_appearance(|window, _cx| window.refresh()).detach();
-                    cx.new(|cx| AgentWorkspaceViewer::new(fallback_options.clone(), cx))
-                },
-            )
-            .expect("failed to open agent workspace viewer");
-            spawn_x11_overlay_hint_task(options.always_on_top);
-        }
+        // `open_window` answers through a task, so the first window and the
+        // layer-shell fallback are opened in order from one task.
+        cx.spawn(async move |cx: &mut AsyncApp| open_viewer_window(options, backend, cx).await)
+            .detach();
     });
     Ok(())
+}
+
+async fn open_viewer_window(options: ViewerOptions, backend: ViewerBackend, cx: &mut AsyncApp) {
+    if backend == ViewerBackend::X11Popup {
+        open_viewer_with(cx, &options, x11_window_options)
+            .await
+            .expect("failed to open agent workspace viewer");
+        spawn_x11_overlay_hint_task(options.always_on_top);
+        return;
+    }
+
+    if !options.always_on_top {
+        open_viewer_with(cx, &options, normal_window_options)
+            .await
+            .expect("failed to open agent workspace viewer");
+        return;
+    }
+
+    let input_forwarding = options.input_forwarding;
+    let layer_shell = open_viewer_with(cx, &options, move |_| {
+        layer_shell_window_options(input_forwarding)
+    });
+    if let Err(error) = layer_shell.await {
+        match maybe_spawn_x11_replacement(&options) {
+            Ok(true) => {
+                eprintln!(
+                    "layer-shell overlay unavailable ({error}); relaunched viewer through X11"
+                );
+                cx.update(|cx| cx.quit());
+                return;
+            }
+            Ok(false) => {}
+            Err(relaunch_error) => {
+                eprintln!(
+                    "layer-shell overlay unavailable ({error}); X11 relaunch failed: {relaunch_error}"
+                );
+            }
+        }
+        eprintln!("layer-shell overlay unavailable ({error}); falling back to undecorated popup");
+        open_viewer_with(cx, &options, x11_window_options)
+            .await
+            .expect("failed to open agent workspace viewer");
+        spawn_x11_overlay_hint_task(options.always_on_top);
+    }
+}
+
+fn open_viewer_with(
+    cx: &mut AsyncApp,
+    options: &ViewerOptions,
+    window_options: impl FnOnce(&App) -> WindowOptions,
+) -> Task<Result<WindowHandle<AgentWorkspaceViewer>>> {
+    let options = options.clone();
+    cx.update(|cx| {
+        cx.open_window(window_options(cx), move |window, cx| {
+            window.set_app_id(VIEWER_APP_ID);
+            window
+                .observe_window_appearance(|window, _cx| window.refresh())
+                .detach();
+            cx.new(|cx| AgentWorkspaceViewer::new(options, cx))
+        })
+    })
 }
 
 fn prepare_viewer_backend() -> ViewerBackend {
