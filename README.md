@@ -61,11 +61,11 @@ Other backends need [their own packages](#backend-packages).
 
 ```bash
 # Install the binary and bundled skill from the release source
-git clone --branch v0.7.0 --depth 1 https://github.com/agent-sh/agent-workspace-linux
+git clone --branch v0.8.0 --depth 1 https://github.com/agent-sh/agent-workspace-linux
 (cd agent-workspace-linux && ./install.sh)
 
 # Or install just the binary with Cargo
-cargo install --locked --root "$HOME/.local" --git https://github.com/agent-sh/agent-workspace-linux --tag v0.7.0 agent-workspace-linux
+cargo install --locked --root "$HOME/.local" --git https://github.com/agent-sh/agent-workspace-linux --tag v0.8.0 agent-workspace-linux
 
 # Or npm: downloads the prebuilt binary and checks its sha256.
 # If you have the old package, remove it first: npm uninstall -g @agent-sh/agent-workspace-linux
