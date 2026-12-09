@@ -160,6 +160,13 @@ jobs:
             --ignore RUSTSEC-2026-0372 \
             --ignore RUSTSEC-2026-0543
 
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked
+
+      - name: Check dependency licenses
+        # deny.toml allows only licenses an MIT binary can ship; GPL is refused.
+        run: cargo deny check licenses
+
   # Validate the shipped SKILL.md and any agent config via agnix.
   # Scoped to skills/ rather than the repo root so the linter only sees the
   # deliverable agent artifact and doesn't flag READMEs, build scripts, or src/.

@@ -1,0 +1,27 @@
+# License gate: cargo deny check licenses
+# The binary ships under MIT, so every crate linked into it must allow MIT
+# distribution. This checks crate metadata only: protocol XML files kept in
+# protocols/ are not crates (fake-input.xml is LGPL-2.1-or-later, the rest
+# are MIT-style or BSD). GPL and AGPL are not on the list; a crate offered under
+# "X OR GPL" passes through its other license.
+[graph]
+all-features = true
+
+[licenses]
+confidence-threshold = 0.93
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
