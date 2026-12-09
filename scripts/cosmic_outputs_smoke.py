@@ -3,15 +3,18 @@
 
 Runs on the host against a built binary: scripts/cosmic_outputs_smoke.py [BIN].
 It needs what `doctor` lists under cosmic_output_blockers: a cosmic-comp build
-with offscreen winit outputs, which this repository does not contain or
-distribute and the user supplies (docs/native-cosmic.md). It also needs
-python3-gi with GTK 4. The portal part runs when `doctor` reports
-ready_for_cosmic_portal and is skipped otherwise. Everything stays inside the
-workspace: its own buses, runtime directory and PipeWire.
+with offscreen winit outputs. This repository does not contain, distribute or
+point to one; which build to use is the user's choice (docs/native-cosmic.md).
+It also needs python3-gi with GTK 4 and GdkPixbuf. The portal part runs when
+`doctor` reports ready_for_cosmic_portal and is skipped otherwise. Everything
+stays inside the workspace: its own buses, runtime directory and PipeWire.
+Nothing is left behind: the runtime directory, its lock and the scratch
+directory are gone when it ends.
 """
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -53,6 +56,57 @@ def wait_for(probe, label, timeout=10):
             return value
         time.sleep(0.1)
     raise AssertionError(f"timed out: {label}")
+
+
+def window_pixels(path):
+    """Where the fixture's flat colour is in a screenshot: a predicate."""
+    import gi
+
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf
+
+    image = GdkPixbuf.Pixbuf.new_from_file(path)
+    pixels, stride, channels = image.get_pixels(), image.get_rowstride(), image.get_n_channels()
+
+    def is_window(x, y):
+        red, green, blue = pixels[y * stride + x * channels:y * stride + x * channels + 3]
+        return red > 200 and green < 60 and blue > 200
+
+    return is_window
+
+
+def shown(geometry, output):
+    """Assert the screenshot shows the window where `geometry` says, on `output` only."""
+    is_window = window_pixels(workspace("screenshot")["screenshot"]["path"])
+    left, right = output["x"], output["x"] + output["width"]
+    bottom = output["y"] + output["height"]
+    # The row and column through the middle of the part this output shows.
+    x0, y0 = max(geometry["x"], left), max(geometry["y"], output["y"])
+    x1, y1 = min(geometry["x"] + geometry["width"], right), min(geometry["y"] + geometry["height"], bottom)
+    assert x0 < x1 and y0 < y1, (geometry, output)
+    row, column = (y0 + y1) // 2, (x0 + x1) // 2
+    across = [x for x in range(left, right) if is_window(x, row)]
+    down = [y for y in range(output["y"], bottom) if is_window(column, y)]
+    assert across and down, ("the window is not drawn on its output", geometry, output["name"])
+    # COSMIC draws a border of one logical unit inside the geometry.
+    slack = 2 * output["scale"] + 1
+    found = {"x": across[0], "y": down[0], "right": across[-1] + 1, "bottom": down[-1] + 1}
+    assert abs(found["x"] - x0) <= slack and abs(found["y"] - y0) <= slack, (found, geometry)
+    assert abs(found["right"] - x1) <= slack and abs(found["bottom"] - y1) <= slack, (found, geometry)
+    # A window is drawn on one output only, even where it reaches past its edge.
+    for other in EXPECTED:
+        if other["name"] != output["name"]:
+            stray = [x for x in range(other["x"], other["x"] + other["width"], 3)
+                     if row < other["height"] and is_window(x, row)]
+            assert not stray, ("the window is also drawn on", other["name"], geometry)
+
+
+def pointer_at(x, y, screen):
+    """Assert the pointer reads back at a pixel, within one logical unit."""
+    pointer = workspace("pointer")["pointer"]
+    slack = EXPECTED[screen]["scale"]
+    assert pointer["screen"] == screen and abs(pointer["x"] - x) <= slack and abs(pointer["y"] - y) <= slack, \
+        ((x, y, screen), pointer)
 
 
 def portal(environment):
@@ -128,7 +182,9 @@ def main():
     command("workspace", "start", "--ack-hidden-workspace", "--id", ID, "--session", "kwin", "--portal", expected=False)
     start = ["start", "--ack-hidden-workspace", "--clean-after", 0, "--session", "cosmic", "--width", 1920, "--height", 1080,
              "--scale", 2, "--output", "1280x1920@1.5"]
-    receipt = Path(tempfile.mkdtemp(prefix="cosmic-outputs-smoke-")) / "clicks.jsonl"
+    scratch = Path(tempfile.mkdtemp(prefix="cosmic-outputs-smoke-"))
+    receipt = scratch / "clicks.jsonl"
+    status = None
     try:
         status = workspace(*start, *(["--portal"] if with_portal else []))["status"]
         assert status["outputs"] == EXPECTED, status["outputs"]
@@ -136,15 +192,54 @@ def main():
         assert status.get("portal", False) == with_portal
         shot = workspace("screenshot")["screenshot"]
         assert (shot["width"], shot["height"]) == (3200, 1920), shot
+        # A running workspace is not handed back for a start that asks for
+        # other outputs or another portal setting.
+        workspace("start", "--ack-hidden-workspace", "--session", "cosmic", "--scale", 2, expected=False)
+        workspace("start", "--ack-hidden-workspace", "--session", "cosmic", "--scale", 2, "--output", "800x600",
+                  *(["--portal"] if with_portal else []), expected=False)
 
         window = workspace("launch", "--wait-window", "--window-timeout-ms", 10000, "--",
                            "python3", FIXTURE, receipt)["windows"][0]
         assert window["geometry"]["screen"] == 0, window
+        first, second = EXPECTED
+
+        def move(x, y):
+            return workspace("move-window", window["id"], x, y)["windows"][0]["geometry"]
+
+        def resize(width, height):
+            return workspace("resize-window", window["id"], width, height)["windows"][0]["geometry"]
+
+        def at(geometry, x, y, screen):
+            assert geometry["screen"] == screen and abs(geometry["x"] - x) <= 1 and abs(geometry["y"] - y) <= 1, \
+                ((x, y, screen), geometry)
+
+        at(move(100, 100), 100, 100, 0)
+        size = (720, 480)
+        # Down the first output until most of the window is below it. The
+        # second output is taller, but nothing is below the first.
+        low = move(100, 900)
+        at(low, 100, 900, 0)
+        shown(low, first)
+        # Resize with the bottom-right corner past the first output's edge,
+        # over the second output's part of the layout, and back.
+        at(move(1300, 100), 1300, 100, 0)
+        grown = resize(900, 480)
+        at(grown, 1300, 100, 0)
+        assert abs(grown["width"] - 900) <= 1 and abs(grown["height"] - 480) <= 1, grown
+        shrunk = resize(*size)
+        assert abs(shrunk["width"] - size[0]) <= 1 and abs(shrunk["height"] - size[1]) <= 1, shrunk
+        # The corner near the first output's right edge: the corner is on the
+        # requested pixel in the screenshot and the window is on that output.
+        straddling = move(1700, 150)
+        at(straddling, 1700, 150, 0)
+        shown(straddling, first)
+
         # Across to the second output: 300,150 pixels into it.
-        moved = workspace("move-window", window["id"], 1920 + 300, 150)["windows"][0]["geometry"]
-        assert moved["screen"] == 1 and abs(moved["x"] - 2220) <= 1 and abs(moved["y"] - 150) <= 1, moved
+        moved = move(1920 + 300, 150)
+        at(moved, 2220, 150, 1)
         # The same logical window is 1.5 pixels per unit there, not 2.
-        assert abs(moved["width"] - window["geometry"]["width"] * 0.75) <= 2, (window, moved)
+        assert abs(moved["width"] - size[0] * 0.75) <= 2, (window, moved)
+        shown(moved, second)
 
         workspace("click", 2220 + 180, 400)
         click = json.loads(wait_for(lambda: receipt.exists() and receipt.read_text(), "click on the second output")
@@ -152,11 +247,14 @@ def main():
         assert click["monitor"]["connector"] == "WINIT-1", click
         # 180 pixels into the window at scale 1.5 is 120 logical units.
         assert abs(click["x"] - 120) <= 1, click
-        pointer = workspace("pointer")["pointer"]
-        assert pointer["screen"] == 1 and abs(pointer["x"] - 2400) <= 2 and abs(pointer["y"] - 400) <= 2, pointer
+        pointer_at(2400, 400, 1)
         workspace("move-pointer", 100, 100)
         pointer = workspace("pointer")["pointer"]
         assert (pointer["x"], pointer["y"], pointer["screen"]) == (100, 100, 0), pointer
+        # The last column and row of each output, and the layout's last pixel.
+        for x, y, screen in ((3199, 1919, 1), (1919, 1000, 0), (1919, 1079, 0), (1000, 1079, 0), (3199, 0, 1)):
+            workspace("click" if (x, y) == (3199, 1919) else "move-pointer", x, y)
+            pointer_at(x, y, screen)
         # Below the shorter first output there is no screen.
         workspace("click", 500, 1500, expected=False)
 
@@ -170,6 +268,12 @@ def main():
         print(json.dumps({"ok": True, "outputs": status["outputs"], "portal": streams}))
     finally:
         subprocess.run([BIN, "workspace", "stop", "--id", ID], capture_output=True, timeout=60)
+        shutil.rmtree(scratch, ignore_errors=True)
+    # --clean-after 0 removes the runtime directory and its lock after the stop.
+    runtime = Path(status["runtime_dir"])
+    lock = runtime.with_name(runtime.name + ".lock")
+    wait_for(lambda: not runtime.exists() and not lock.exists(), f"{runtime} and {lock.name} removed")
+    assert not scratch.exists(), scratch
 
 
 if __name__ == "__main__":

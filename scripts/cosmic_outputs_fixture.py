@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""GTK4 client recording each click with the monitor it arrived on."""
+"""GTK4 client recording each click with the monitor it arrived on.
+
+The whole window, title bar included, is one flat colour that nothing else in
+the workspace has, so a screenshot shows where its edges are.
+"""
 import json
 import sys
 
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gtk  # noqa: E402
+from gi.repository import Gdk, Gtk  # noqa: E402
 
 receipt = sys.argv[1]
+COLOUR = "#ff00ff"
 
 
 def monitor(window):
@@ -18,6 +23,11 @@ def monitor(window):
 
 
 def activate(app):
+    style = Gtk.CssProvider()
+    style.load_from_data(
+        f"window, headerbar, label {{ background: {COLOUR}; border-radius: 0; box-shadow: none; }}".encode()
+    )
+    Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), style, Gtk.STYLE_PROVIDER_PRIORITY_USER)
     window = Gtk.ApplicationWindow(application=app, title="COSMIC outputs fixture")
     window.set_default_size(360, 240)
     area = Gtk.Label(label="click")
