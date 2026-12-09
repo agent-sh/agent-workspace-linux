@@ -244,7 +244,7 @@ Hyprland runs on a private KWin renderer with a separate headless output, native
 
 <br>
 
-`cosmic-comp` runs under a software-only Weston headless parent, with no host display, input device or GPU. It supports fractional scaling and authenticated XWayland clients. See [the COSMIC guide](docs/native-cosmic.md).
+`cosmic-comp` runs under a software-only Weston headless parent, with no host display, input device or GPU. It supports fractional scaling and authenticated XWayland clients. Two extras are opt-in. `--output WIDTHxHEIGHT@SCALE` adds outputs with their own size and scale; it needs a cosmic-comp build with offscreen winit outputs, which this repository does not contain, distribute or point to: you choose and supply the compositor binary, or a source directory for `scripts/cosmic_extras.sh` to build. `--portal` runs a private PipeWire and xdg-desktop-portal in the workspace with the installed compositor; where the distribution does not ship xdg-desktop-portal-cosmic, the same script builds a source directory you supply. `doctor` reports what either lacks. See [the COSMIC guide](docs/native-cosmic.md).
 
 </details>
 
@@ -384,6 +384,7 @@ Each native backend has a disposable Ubuntu 26.04 acceptance probe. Build the bi
 | `scripts/kwin_cul_probe.sh` | computer-use-linux against the same KWin desktop: AT-SPI activation, global logical-coordinate clicks and client-local element fallback on a Qt window at 150%. Set `KWIN_PROBE_BIN` and `COMPUTER_USE_LINUX_BIN`. |
 | `scripts/hyprland_probe.sh` | See [the Hyprland guide](docs/hyprland.md). |
 | `scripts/cosmic_probe.sh` | See [the COSMIC guide](docs/native-cosmic.md). |
+| `scripts/cosmic_outputs_smoke.py` | Two COSMIC outputs and the private portal, on the host. See [the COSMIC guide](docs/native-cosmic.md). |
 | `scripts/i3_smoke.py` | The real private i3 session and its apps. Set `AGENT_WORKSPACE_BIN`. |
 
 Portal consent in the computer-use-linux probe applies only to the disposable workspace.

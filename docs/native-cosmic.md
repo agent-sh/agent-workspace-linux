@@ -23,6 +23,171 @@ backend and kiosk shell, XWayland, xrdb, xauth, D-Bus, wl-clipboard, bubblewrap 
 ready until COSMIC publishes its client environment and the native geometry,
 output scale and EI input checks succeed.
 
+## More than one output
+
+`--output WIDTHxHEIGHT[@SCALE]` adds an output beside the first one. Repeat it
+for up to three more. `--width`, `--height` and `--scale` describe the first.
+
+```
+agent-workspace-linux workspace start --ack-hidden-workspace --session cosmic \
+  --width 3840 --height 2160 --scale 2 --output 1280x1920@1.5
+```
+
+MCP callers pass `"outputs":[{"width":1280,"height":1920,"scale":1.5}]` to
+`workspace_start`. Without `--output` nothing changes: one output, the
+installed compositor.
+
+Stock cosmic-comp cannot do this. Its winit and X11 backends create exactly
+one output, Weston's headless backend cannot be loaded twice, and KMS needs a
+DRM device. More than one output needs a cosmic-comp build with offscreen
+winit outputs. This repository does not contain, distribute or point to one:
+which build to run, and where it comes from, is your choice. You supply the
+compositor binary, or a source directory to build.
+
+What a session with `--output` needs from that compositor: it reads
+`COSMIC_WINIT_VIRTUAL_OUTPUTS`, a comma-separated list of `WIDTHxHEIGHT`, and
+creates one offscreen output per entry next to the window output `WINIT-0`.
+`COSMIC_WINIT_VIRTUAL_OUTPUTS=1280x1920` creates `WINIT-1`. Clients, output
+management, capture and EI input must see it as a real output.
+
+The session takes the first of these that reads the variable:
+
+1. `~/.local/opt/agent-workspace-linux-cosmic/bin/cosmic-comp`
+   (`AGENT_WORKSPACE_COSMIC_PREFIX` moves the prefix). Put your binary there.
+2. The installed `cosmic-comp`.
+
+It runs in the same sandbox as the installed compositor. `doctor` reports
+`ready_for_cosmic_outputs` and `cosmic_output_blockers`.
+
+To build a source directory of your own, without root:
+
+```
+COSMIC_COMP_SRC=/path/to/compositor/source scripts/cosmic_extras.sh comp
+```
+
+The script builds that directory as it finds it and installs the result into
+the prefix. It downloads no source, checks nothing out and applies no patch.
+It writes nothing into the directory: cargo's target directory is under
+`~/.cache/agent-workspace-linux/cosmic-extras` (`COSMIC_EXTRAS_WORK_DIR` moves
+it), one per source directory. `COSMIC_EXTRAS_CARGO` picks the cargo command,
+for example `"cargo +1.93.1"`; by default the source's own toolchain file
+decides. `bin/cosmic-comp.source` in the prefix records the directory and, for
+a git checkout, its HEAD. The script fails with a message when
+`COSMIC_COMP_SRC` is unset or is not a source directory.
+
+Outputs are laid out left to right in logical space with no gap: the layout
+above gives `WINIT-0` at logical 0,0 (1920x1080) and `WINIT-1` at 1920,0
+(853x1280). Start fails unless every output exists at the requested size and
+scale. `status.outputs` lists them.
+
+Workspace coordinates stay physical pixels. Outputs sit side by side at their
+own pixel size, in output order, so the example is 5120x2160 and `WINIT-1`
+starts at x=3840. Screenshots have that size; the area below a shorter output
+is black and belongs to no output, and input there is refused. Each point is
+converted with the scale of the output it is on.
+
+COSMIC keeps a window on one output and draws it only there. Window geometry
+is in that output's pixels and reports the output index as `screen`. A part
+that reaches past the output's edge is not drawn on the next output, as at the
+edge of the workspace. `move-window X Y` puts the window on the output that
+holds pixel X,Y, with its corner on that pixel; the window keeps its logical
+size, so its pixel size changes with the scale. `resize-window` takes the size
+in the pixels of the window's output. Both drag in logical units, so the
+pointer may start on one output and end on another. The pointer reports its
+output index as `screen` too.
+
+Screenshots, window geometry, the pointer and input all use the outputs the
+compositor has at that moment, and `status` reads them again each time it is
+asked. A scale changed inside the session changes all of them together.
+
+Starting an id that is already running with other outputs or another portal
+setting is refused; it does not return the running workspace.
+`status.requested_outputs` keeps the outputs the session was started with.
+
+Limits:
+
+- Output sizes are fixed for the session.
+- On the last pixel column or row of an output the pointer stops up to half a
+  logical unit short of the pixel asked for: COSMIC reports a pointer nearer
+  the edge on the next output, or on none. This holds with one output too.
+- The compositor must not render a disabled output. One that does logs a
+  render failure in a tight loop once `WINIT-0` is disabled.
+- The GPUI viewer was not exercised with more than one output.
+
+## Desktop portal
+
+`--portal` (MCP: `"portal":true`) runs a private PipeWire, WirePlumber,
+xdg-permission-store, xdg-desktop-portal-cosmic and xdg-desktop-portal in the
+workspace. Apps in the workspace then get `org.freedesktop.portal.Desktop`
+with Screenshot, ScreenCast and RemoteDesktop, and `pipewire-0` in the
+workspace runtime directory. Without `--portal` none of these run. `--portal`
+with one output runs the installed compositor; only `--output` needs the
+build described above.
+
+```
+agent-workspace-linux workspace start --ack-hidden-workspace --session cosmic \
+  --width 1920 --height 1080 --scale 2 --output 1280x1920@1.5 --portal
+```
+
+Install pipewire, wireplumber and xdg-desktop-portal. The COSMIC backend is
+found in `/usr/libexec` or `/usr/lib` with its `cosmic.portal`. Where the
+distribution does not ship it, put a build of your choice in the same user
+prefix (`libexec/xdg-desktop-portal-cosmic` and
+`share/xdg-desktop-portal/portals/cosmic.portal`), or build a source directory
+of your own into it:
+
+```
+COSMIC_PORTAL_SRC=/path/to/portal/source scripts/cosmic_extras.sh portal
+```
+
+`doctor` reports `ready_for_cosmic_portal` and names each missing part in
+`cosmic_portal_blockers`.
+
+The workspace session bus activates nothing, so the daemon starts each service
+and stops them with the workspace. A killed daemon takes them along, and
+`workspace cleanup` stops any that are left, from the record in
+`portal-children.json`. Their logs are `portal-*.log` in the runtime
+directory. All of them use the workspace's buses, runtime directory and private
+XDG directories. PipeWire, WirePlumber, the permission store and the backend
+also get a private `/dev` like the compositor's, and WirePlumber's audio,
+Bluetooth and camera monitors are disabled: PipeWire lists no devices. The
+frontend runs as a plain process because it identifies callers through
+`/proc/PID/root`, which a user namespace may not open. Only `cosmic.portal` is
+offered to it. Portal screenshots are written under `session-cache`.
+
+The share and access dialogs are windows in the workspace. Answer them with
+`workspace click`, or grant beforehand in the workspace's own permission
+store, which the real one never sees:
+
+```
+eval "$(agent-workspace-linux workspace env --id ID --shell)"
+store=org.freedesktop.impl.portal.PermissionStore
+busctl --user call $store /org/freedesktop/impl/portal/PermissionStore $store \
+  SetPermission sbssas screenshot true screenshot "" 1 yes
+busctl --user call $store /org/freedesktop/impl/portal/PermissionStore $store \
+  Set "sbsa{sas}v" screencast true "$(uuidgen)" 1 "" 1 yes \
+  "(suv)" COSMIC 1 "(asas)" 2 WINIT-0 WINIT-1 0
+```
+
+The UUID is the restore token a client passes to `SelectSources`; the output
+names in it are what gets shared. A token naming a missing output falls back
+to the dialog.
+
+Each ScreenCast stream has its output's logical position and its own pixel
+size: `WINIT-0` at 0,0 with 1920x1080 and `WINIT-1` at 960,0 with 1280x1920
+for the command above. RemoteDesktop absolute pointer coordinates are stream
+pixels. The backend drops pointer events sent before its EI devices resume,
+so a client should repeat the first motion briefly. Frames of `WINIT-0` carry
+the winit flip only as PipeWire video-transform metadata.
+
+`scripts/cosmic_outputs_smoke.py` checks two outputs on the host: layout,
+screenshot size, a window moved down past the shorter output, resized over the
+boundary, moved to the first output's edge and across, each compared with the
+screenshot, clicks and the pointer on both outputs including their last pixel
+column and row, a refused start with other outputs, and, when the portal is
+available, a ScreenCast of both outputs. It leaves no runtime directory, lock
+or scratch file.
+
 ## Controls and coordinates
 
 The backend uses COSMIC toplevel information and management, ext image-copy
@@ -48,8 +213,8 @@ Raising a window uses COSMIC activation and also gives it keyboard focus.
 
 ## Compositor launch
 
-Only `cosmic-comp` runs, not `cosmic-session`, panels, a desktop portal or a
-settings daemon. COSMIC is started in its supported kiosk mode with an owned
+Only `cosmic-comp` runs, not `cosmic-session`, panels or a settings daemon,
+and no desktop portal unless `--portal` asks for one. COSMIC is started in its supported kiosk mode with an owned
 workspace guard child. Kiosk mode disables configured shortcuts and their
 configuration watcher. It does not turn every workspace application into a
 fullscreen window.

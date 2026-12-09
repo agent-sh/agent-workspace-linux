@@ -129,6 +129,17 @@ fractional output scales; see [the Hyprland backend guide](../../docs/hyprland.m
 COSMIC runs `cosmic-comp` under a software-only private Weston parent; see
 [the COSMIC guide](../../docs/native-cosmic.md) for its compositor and
 XWayland dependencies.
+COSMIC alone takes `outputs` (CLI `--output WIDTHxHEIGHT@SCALE`, repeatable)
+for more outputs with their own size and scale, and `portal: true` (CLI
+`--portal`) for a private PipeWire and xdg-desktop-portal; `workspace_doctor`
+lists what either lacks under `cosmic_output_blockers` and
+`cosmic_portal_blockers`. More than one output needs a cosmic-comp build with
+offscreen winit outputs, which this repository does not contain, distribute
+or point to: the user chooses and supplies a compositor binary or its source
+directory (see the COSMIC guide). `portal` with one output runs the installed
+compositor. A window is drawn on one output only; `move-window X Y` puts it on
+the output holding that pixel. Starting a running id with other outputs or
+another portal setting is refused.
 Select i3 with `session: {"backend":"i3"}` or `--session i3`. It uses scale 1,
 needs `i3-wm` and the X11 dependencies including ImageMagick `import`, and has
 no launcher bindings or startup commands. Move and resize float the target window.
