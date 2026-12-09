@@ -3472,9 +3472,6 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
     Ok(())
 }
 
-/// The runtime directory outlives a stop so its logs and events stay readable.
-/// A cleanup delay outlives the stop too, so it needs a process of its own: the
-/// daemon is about to exit.
 /// Held while a runtime directory is created and recorded, and while a timer
 /// checks and removes one. The file sits beside the workspace directory, so
 /// removing that directory cannot take the lock with it.
@@ -3516,6 +3513,9 @@ impl WorkspaceLock {
     }
 }
 
+/// The runtime directory outlives a stop so its logs and events stay readable.
+/// A cleanup delay outlives the stop too, so it needs a process of its own: the
+/// daemon is about to exit.
 fn spawn_runtime_cleanup(id: &str, session_id: &str, seconds: u64) -> Result<()> {
     let mut helper = Command::new(daemon_executable_path()?);
     helper
@@ -3523,6 +3523,9 @@ fn spawn_runtime_cleanup(id: &str, session_id: &str, seconds: u64) -> Result<()>
         .arg(id)
         .arg(session_id)
         .arg(seconds.to_string())
+        // The timer launches nothing, so it needs no permission ceiling, and a
+        // ceiling file that went away while the workspace ran must not stop it.
+        .env_remove("AGENT_WORKSPACE_PERMISSIONS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -3546,15 +3549,22 @@ pub fn run_runtime_cleanup(args: Vec<String>) -> Result<()> {
         .parse()
         .context("cleanup delay must be a whole number of seconds")?;
     thread::sleep(Duration::from_secs(seconds));
-    let runtime_dir = workspace_dir(&id);
-    let _lock = WorkspaceLock::acquire(&runtime_dir)?;
-    if !runtime_belongs_to_run(&runtime_dir, session_id) {
-        return Ok(());
+    if remove_runtime_of_run(&workspace_dir(&id), session_id)? {
+        eprintln!("removed runtime for workspace {id} {seconds}s after it stopped");
     }
-    remove_stale_runtime(&runtime_dir)
-        .with_context(|| format!("failed to remove {}", runtime_dir.display()))?;
-    eprintln!("removed runtime for workspace {id} {seconds}s after it stopped");
     Ok(())
+}
+
+/// Check and remove under the lock a start holds while it prepares the folder,
+/// so a start cannot land between the two. Returns whether the folder went.
+fn remove_runtime_of_run(runtime_dir: &Path, session_id: &str) -> Result<bool> {
+    let _lock = WorkspaceLock::acquire(runtime_dir)?;
+    if !runtime_belongs_to_run(runtime_dir, session_id) {
+        return Ok(false);
+    }
+    remove_stale_runtime(runtime_dir)
+        .with_context(|| format!("failed to remove {}", runtime_dir.display()))?;
+    Ok(true)
 }
 
 /// Only the run that asked for cleanup may remove the folder. Every start
@@ -9806,6 +9816,77 @@ mod tests {
         assert!(runtime_belongs_to_run(&dir, "session-b"));
         assert!(!runtime_belongs_to_run(&dir, "session-a"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn clean_after_scratch(name: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let scratch =
+            std::env::temp_dir().join(format!("awl-{name}-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&scratch).expect("scratch");
+        scratch
+    }
+
+    #[test]
+    fn the_timer_removes_only_the_run_that_asked() {
+        let scratch = clean_after_scratch("clean-after");
+        let runtime = scratch
+            .join("root")
+            .join("agent-workspace-linux")
+            .join("ws");
+        let start = |session_id: &str| {
+            let _lock = WorkspaceLock::acquire(&runtime).expect("lock");
+            create_private_runtime_dir(&runtime).expect("runtime");
+            fs::write(runtime.join(WORKSPACE_RUN_FILE), format!("{session_id}\n")).expect("mark");
+            fs::write(runtime.join("daemon.out.log"), "log\n").expect("log");
+        };
+
+        start("run-a");
+        start("run-b");
+        assert!(!remove_runtime_of_run(&runtime, "run-a").expect("late timer"));
+        assert!(
+            runtime.join("daemon.out.log").exists(),
+            "restart keeps its folder"
+        );
+
+        assert!(remove_runtime_of_run(&runtime, "run-b").expect("own timer"));
+        assert!(!runtime.exists());
+        // The lock sits beside the folder, so removing the folder leaves it.
+        assert!(runtime.with_file_name("ws.lock").exists());
+        assert!(!remove_runtime_of_run(&runtime, "run-b").expect("already gone"));
+
+        fs::remove_dir_all(&scratch).expect("remove scratch");
+    }
+
+    #[test]
+    fn the_cleanup_lock_refuses_a_planted_link_or_shared_root() {
+        let scratch = clean_after_scratch("clean-lock");
+        let runtime = |root: &Path| root.join("agent-workspace-linux").join("ws");
+
+        let linked = scratch.join("linked");
+        fs::create_dir_all(linked.join("agent-workspace-linux")).expect("base");
+        fs::set_permissions(&linked, fs::Permissions::from_mode(0o700)).expect("chmod root");
+        let target = scratch.join("target");
+        std::os::unix::fs::symlink(
+            &target,
+            linked.join("agent-workspace-linux").join("ws.lock"),
+        )
+        .expect("plant link");
+        assert!(WorkspaceLock::acquire(&runtime(&linked)).is_err());
+        assert!(!target.exists(), "the link was not followed");
+
+        let shared = scratch.join("shared");
+        fs::create_dir_all(&shared).expect("shared root");
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).expect("chmod shared");
+        assert!(WorkspaceLock::acquire(&runtime(&shared)).is_err());
+        assert!(!shared
+            .join("agent-workspace-linux")
+            .join("ws.lock")
+            .exists());
+
+        fs::remove_dir_all(&scratch).expect("remove scratch");
     }
 
     // 2026-10-26: a note before the error hid GNOME's scale message.

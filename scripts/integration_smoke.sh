@@ -527,4 +527,27 @@ sleep 2
 run_awl workspace list > "$SMOKE_DIR/self-stop-list.json"
 assert_json '.workspaces[] | select(.id == $id and .running == false and .manifest.ready == false and .manifest.stopped_at_unix != null)' "$SMOKE_DIR/self-stop-list.json" --arg id "$SELF_STOP_ID"
 
+echo "== runtime folder cleanup after stop =="
+CLEAN_ID="clean-after-smoke-$$"
+WORKSPACE_IDS+=("$CLEAN_ID")
+STALE_CLEANUP_IDS+=("$CLEAN_ID")
+CLEAN_DIR="$RUNTIME_DIR/agent-workspace-linux/$CLEAN_ID"
+if run_awl workspace start --ack-hidden-workspace --id "$CLEAN_ID" --clean-after soon >/dev/null 2>&1; then
+  echo "an invalid --clean-after value was accepted" >&2
+  exit 1
+fi
+run_awl workspace start --ack-hidden-workspace --id "$CLEAN_ID" --purpose "Clean-after smoke" --clean-after 0 > "$SMOKE_DIR/clean-start.json"
+test -d "$CLEAN_DIR"
+run_awl workspace stop --id "$CLEAN_ID" > "$SMOKE_DIR/clean-stop.json"
+for _ in {1..100}; do
+  [[ -d "$CLEAN_DIR" ]] || break
+  sleep 0.1
+done
+test ! -d "$CLEAN_DIR"
+# The default keeps the folder, and a timer from the earlier run leaves it.
+run_awl workspace start --ack-hidden-workspace --id "$CLEAN_ID" --purpose "Clean-after smoke" > "$SMOKE_DIR/clean-restart.json"
+run_awl workspace stop --id "$CLEAN_ID" > "$SMOKE_DIR/clean-restop.json"
+sleep 1
+test -f "$CLEAN_DIR/daemon.out.log"
+
 echo "integration smoke passed"
