@@ -2,7 +2,9 @@
 //! Kiosk mode disables launch shortcuts; its immutable PATH contains only the
 //! authenticated XWayland wrapper and xrdb, never desktop launchers or shells.
 use super::private::{bus_address, prepare_child, wait_for, PrivateSession};
-use crate::workspace::{cleanup_stale_process_pid, command_path_check, DaemonOptions};
+use crate::workspace::{
+    cleanup_stale_process_pid, command_path_check, DaemonOptions, WorkspaceOutput,
+};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -25,6 +27,178 @@ pub(crate) fn blockers() -> Vec<String> {
     ["cosmic-comp",
         "bwrap","weston","Xwayland","xrdb","xauth","dbus-daemon","wl-copy","wl-paste","timeout"].into_iter().filter(|n|!command_path_check(n).ok).map(|n|format!("Install {n} for native COSMIC workspaces (COSMIC 1.0 with EI text input, Weston headless kiosk shell). ")).collect()
 }
+/// The variable a cosmic-comp build with offscreen winit outputs reads:
+/// `WIDTHxHEIGHT[,WIDTHxHEIGHT...]`, one offscreen output each.
+const VIRTUAL_OUTPUTS_ENV: &str = "COSMIC_WINIT_VIRTUAL_OUTPUTS";
+/// Overrides where `scripts/cosmic_extras.sh` installed its builds.
+const EXTRAS_PREFIX_ENV: &str = "AGENT_WORKSPACE_COSMIC_PREFIX";
+
+/// The user prefix holding what a distribution may not ship: a cosmic-comp
+/// with offscreen winit outputs and xdg-desktop-portal-cosmic. The user
+/// chooses and supplies both, as binaries or as source to build.
+fn extras_prefix() -> Option<PathBuf> {
+    std::env::var_os(EXTRAS_PREFIX_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|home| !home.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/opt/agent-workspace-linux-cosmic"))
+        })
+}
+
+/// Whether a compositor binary reads the virtual-output variable. Stock
+/// cosmic-comp creates exactly one output on every backend usable here.
+fn supports_virtual_outputs(path: &Path) -> bool {
+    use std::{collections::HashMap, sync::Mutex, time::SystemTime};
+    type Seen = HashMap<(PathBuf, u64, Option<SystemTime>), bool>;
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    let key = (path.to_owned(), metadata.len(), metadata.modified().ok());
+    let mut seen = SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *seen
+        .get_or_insert_with(HashMap::new)
+        .entry(key)
+        .or_insert_with(|| {
+            fs::read(path).is_ok_and(|bytes| {
+                let needle = VIRTUAL_OUTPUTS_ENV.as_bytes();
+                bytes.windows(needle.len()).any(|window| window == needle)
+            })
+        })
+}
+
+/// The compositor for a session with more than one output: the build in the
+/// extras prefix, or the installed one once it has the same support.
+fn virtual_output_compositor_in(prefix: Option<&Path>, system: Option<PathBuf>) -> Option<PathBuf> {
+    prefix
+        .map(|prefix| prefix.join("bin/cosmic-comp"))
+        .into_iter()
+        .chain(system)
+        .find(|path| supports_virtual_outputs(path))
+}
+fn virtual_output_compositor() -> Option<PathBuf> {
+    virtual_output_compositor_in(extras_prefix().as_deref(), executable("cosmic-comp").ok())
+}
+
+pub(crate) fn multi_output_blockers() -> Vec<String> {
+    if virtual_output_compositor().is_some() {
+        return Vec::new();
+    }
+    vec![format!(
+        "More than one COSMIC output needs a cosmic-comp build with offscreen winit outputs, \
+         which this project does not contain, distribute or point to: the choice of build is \
+         yours. Put a compositor binary that reads {VIRTUAL_OUTPUTS_ENV} at {}, or build a \
+         source directory of your own with COSMIC_COMP_SRC=DIR scripts/cosmic_extras.sh comp.",
+        extras_prefix()
+            .unwrap_or_else(|| PathBuf::from("$AGENT_WORKSPACE_COSMIC_PREFIX"))
+            .join("bin/cosmic-comp")
+            .display()
+    )]
+}
+
+/// The programs of a private desktop portal.
+#[derive(Debug)]
+struct PortalParts {
+    pipewire: PathBuf,
+    wireplumber: PathBuf,
+    permission_store: PathBuf,
+    frontend: PathBuf,
+    backend: PathBuf,
+    /// The backend's `cosmic.portal` description.
+    description: PathBuf,
+}
+
+/// The portal services are not on PATH; distributions keep them in one of these.
+const SERVICE_DIRS: [&str; 2] = ["/usr/libexec", "/usr/lib"];
+
+fn portal_parts_in(
+    prefix: Option<&Path>,
+    service_dirs: &[&Path],
+    on_path: impl Fn(&str) -> Option<PathBuf>,
+) -> std::result::Result<PortalParts, Vec<String>> {
+    let mut missing = Vec::new();
+    let mut need = |name: &str, found: bool, hint: &str| {
+        if !found {
+            missing.push(format!("{hint} {name} for the COSMIC workspace portal."));
+        }
+    };
+    let service = |name: &str| {
+        service_dirs
+            .iter()
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+    };
+    let pipewire = on_path("pipewire");
+    need("pipewire", pipewire.is_some(), "Install");
+    let wireplumber = on_path("wireplumber");
+    need("wireplumber", wireplumber.is_some(), "Install");
+    let permission_store = service("xdg-permission-store");
+    need(
+        "xdg-permission-store (xdg-desktop-portal)",
+        permission_store.is_some(),
+        "Install",
+    );
+    let frontend = service("xdg-desktop-portal");
+    need("xdg-desktop-portal", frontend.is_some(), "Install");
+    // Each backend ships its description under share, beside its program.
+    let backend = prefix
+        .map(|prefix| prefix.join("libexec"))
+        .into_iter()
+        .chain(service_dirs.iter().map(|dir| dir.to_path_buf()))
+        .find_map(|dir| {
+            let backend = dir.join("xdg-desktop-portal-cosmic");
+            let description = dir
+                .parent()?
+                .join("share/xdg-desktop-portal/portals/cosmic.portal");
+            (backend.is_file() && description.is_file()).then_some((backend, description))
+        });
+    need(
+        "xdg-desktop-portal-cosmic (COSMIC_PORTAL_SRC=DIR scripts/cosmic_extras.sh portal builds \
+         a source directory of your own)",
+        backend.is_some(),
+        "Install or build",
+    );
+    match (pipewire, wireplumber, permission_store, frontend, backend) {
+        (
+            Some(pipewire),
+            Some(wireplumber),
+            Some(permission_store),
+            Some(frontend),
+            Some((backend, description)),
+        ) => Ok(PortalParts {
+            pipewire,
+            wireplumber,
+            permission_store,
+            frontend,
+            backend,
+            description,
+        }),
+        _ => Err(missing),
+    }
+}
+fn portal_parts() -> std::result::Result<PortalParts, Vec<String>> {
+    let dirs = SERVICE_DIRS.map(Path::new);
+    portal_parts_in(extras_prefix().as_deref(), &dirs, |name| {
+        executable(name).ok()
+    })
+}
+
+pub(crate) fn portal_blockers() -> Vec<String> {
+    portal_parts().err().unwrap_or_default()
+}
+
+/// WirePlumber must not open the user's sound cards, Bluetooth or cameras.
+const WIREPLUMBER_NO_HARDWARE: &str = "wireplumber.profiles = {
+  main = {
+    hardware.audio = disabled
+    hardware.bluetooth = disabled
+    hardware.video-capture = disabled
+  }
+}
+";
+
 fn client_environment(runtime: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&fs::read(runtime.join(ENV_FILE))?)?)
 }
@@ -58,6 +232,7 @@ pub(crate) fn configure_process_environment(
         .env("XDG_CONFIG_HOME", runtime.join("session-config"))
         .env("XDG_DATA_HOME", runtime.join("session-data"))
         .env("XDG_CACHE_HOME", runtime.join("session-cache"))
+        .env_remove(VIRTUAL_OUTPUTS_ENV)
         .env("GDK_BACKEND", "wayland")
         .env("QT_QPA_PLATFORM", "wayland")
         .env("SDL_VIDEODRIVER", "wayland")
@@ -357,6 +532,9 @@ fn compositor_namespace(runtime: &Path, wrapper: Option<&Path>) -> Result<Comman
 
 pub(crate) struct CosmicSession {
     private: PrivateSession,
+    /// The private portal's services, in start order.
+    portal: Vec<Child>,
+    outputs: Vec<WorkspaceOutput>,
     parent: Option<Child>,
     lifetime: Option<UnixStream>,
     runtime: PathBuf,
@@ -375,6 +553,7 @@ impl CosmicSession {
             "session-config",
             "session-data",
             "session-cache",
+            "session-state",
             "cosmic-bin",
             "parent-bin",
         ] {
@@ -433,6 +612,8 @@ impl CosmicSession {
         })?;
         let mut session = Self {
             private,
+            portal: Vec::new(),
+            outputs: Vec::new(),
             parent: None,
             lifetime: None,
             runtime: runtime.to_owned(),
@@ -482,8 +663,25 @@ impl CosmicSession {
             "private COSMIC Wayland parent",
         )?;
         let mut compositor = compositor_namespace(runtime, Some(&bin.join("Xwayland")))?;
-        compositor.arg(executable("cosmic-comp")?);
+        let extra_outputs = &options.extras.outputs;
+        compositor.arg(if extra_outputs.is_empty() {
+            executable("cosmic-comp")?
+        } else {
+            fs::canonicalize(
+                virtual_output_compositor().with_context(|| multi_output_blockers().join(" "))?,
+            )?
+        });
         configure_process_environment(&mut compositor, runtime, "", &options.xauthority_path);
+        if !extra_outputs.is_empty() {
+            compositor.env(
+                VIRTUAL_OUTPUTS_ENV,
+                extra_outputs
+                    .iter()
+                    .map(|output| format!("{}x{}", output.width, output.height))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
         compositor
             .env("HOME", runtime.join("session-home"))
             .env("PATH", &bin)
@@ -552,8 +750,28 @@ impl CosmicSession {
                 .push((path, metadata.dev(), metadata.ino()));
         }
 
-        control(runtime, "scale", &json!({"scale":options.session.scale}))?;
-        let snapshot = control(runtime, "snapshot", &json!({}))?;
+        let snapshot = if options.extras.outputs.is_empty() {
+            control(runtime, "scale", &json!({"scale":options.session.scale}))?;
+            control(runtime, "snapshot", &json!({}))?
+        } else {
+            let requested = std::iter::once((options.width, options.height, options.session.scale))
+                .chain(
+                    options
+                        .extras
+                        .outputs
+                        .iter()
+                        .map(|output| (output.width, output.height, output.scale)),
+                )
+                .collect::<Vec<_>>();
+            let scales = requested.iter().map(|r| r.2).collect::<Vec<_>>();
+            control(runtime, "scale", &json!({"scales":scales}))?;
+            let snapshot = control(runtime, "snapshot", &json!({}))?;
+            let outputs: Vec<WorkspaceOutput> = serde_json::from_value(snapshot["outputs"].clone())
+                .context("COSMIC outputs unavailable")?;
+            check_outputs(&requested, &outputs)?;
+            session.outputs = outputs;
+            snapshot
+        };
         let scale = snapshot["scale"]
             .as_f64()
             .context("COSMIC scale unavailable")?;
@@ -569,16 +787,165 @@ impl CosmicSession {
             .context("COSMIC height unavailable")? as u32;
         // Probe input before advertising a ready desktop. No synthesized events.
         control(runtime, "input", &json!([]))?;
+        if options.extras.portal {
+            session.start_portal(&options.xauthority_path)?;
+        }
         Ok(session)
     }
     pub(crate) fn pid(&self) -> Option<u32> {
         self.private.pid()
+    }
+    pub(crate) fn outputs(&self) -> Vec<WorkspaceOutput> {
+        self.outputs.clone()
+    }
+    /// PipeWire, WirePlumber, the permission store, the COSMIC portal backend
+    /// and the portal frontend, on the workspace's own buses and runtime
+    /// directory. The session bus activates nothing, so each is started here.
+    /// PipeWire, WirePlumber and the backend get a private `/dev` like the
+    /// compositor's: no sound card, camera, input or DRM device exists for
+    /// them to open.
+    fn start_portal(&mut self, xauthority: &Path) -> Result<()> {
+        let parts = portal_parts().map_err(|missing| anyhow::anyhow!(missing.join(" ")))?;
+        let runtime = self.runtime.clone();
+        let config = runtime.join("session-config");
+        let wireplumber = config.join("wireplumber/wireplumber.conf.d");
+        fs::create_dir_all(&wireplumber)?;
+        fs::write(
+            wireplumber.join("90-no-hardware.conf"),
+            WIREPLUMBER_NO_HARDWARE,
+        )?;
+        fs::create_dir_all(config.join("xdg-desktop-portal"))?;
+        fs::write(
+            config.join("xdg-desktop-portal/portals.conf"),
+            "[preferred]\ndefault=cosmic\n",
+        )?;
+        // Only the COSMIC backend: the host's other portal backends stay unknown.
+        let descriptions = runtime.join("portal-descriptions");
+        fs::create_dir_all(&descriptions)?;
+        fs::copy(&parts.description, descriptions.join("cosmic.portal"))?;
+        let bus = zbus::blocking::connection::Builder::address(bus_address(&runtime).as_str())?
+            .method_timeout(Duration::from_secs(3))
+            .build()?;
+        let owned = |name: &str| -> Result<bool> {
+            Ok(bus
+                .call_method(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    Some("org.freedesktop.DBus"),
+                    "NameHasOwner",
+                    &(name,),
+                )?
+                .body()
+                .deserialize()?)
+        };
+        let pipewire_socket = runtime.join("pipewire-0");
+        for stale in [
+            "pipewire-0",
+            "pipewire-0.lock",
+            "pipewire-0-manager",
+            "pipewire-0-manager.lock",
+        ] {
+            let _ = fs::remove_file(runtime.join(stale));
+        }
+        let services: [(&str, &Path, Option<&str>); 5] = [
+            ("pipewire", &parts.pipewire, None),
+            ("wireplumber", &parts.wireplumber, None),
+            (
+                "permission-store",
+                &parts.permission_store,
+                Some("org.freedesktop.impl.portal.PermissionStore"),
+            ),
+            (
+                "backend",
+                &parts.backend,
+                Some("org.freedesktop.impl.portal.desktop.cosmic"),
+            ),
+            (
+                "frontend",
+                &parts.frontend,
+                Some("org.freedesktop.portal.Desktop"),
+            ),
+        ];
+        for (name, program, bus_name) in services {
+            // The frontend identifies a caller through /proc/PID/root, which a
+            // user namespace may not open; it runs as a plain process and
+            // opens no devices itself. The others get a private /dev.
+            let mut command = if name == "frontend" {
+                Command::new(program)
+            } else {
+                let mut command = Command::new(executable("bwrap")?);
+                command
+                    .args(["--bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
+                    .args(["--die-with-parent", "--"])
+                    .arg(program);
+                command
+            };
+            configure_process_environment(&mut command, &runtime, "", xauthority);
+            command
+                .env("HOME", runtime.join("session-home"))
+                .env("XDG_STATE_HOME", runtime.join("session-state"))
+                .env("XDG_DESKTOP_PORTAL_DIR", &descriptions)
+                // Portal screenshots are written to the temporary directory.
+                .env("TMPDIR", runtime.join("session-cache"))
+                .env("LIBGL_ALWAYS_SOFTWARE", "1");
+            super::private::use_mesa_egl(&mut command);
+            prepare_child(&mut command);
+            let log = format!("portal-{name}.log");
+            let (stdout, stderr) = log_file(&runtime.join(&log))?;
+            command.stdout(stdout).stderr(stderr);
+            self.portal.push(
+                command
+                    .spawn()
+                    .with_context(|| format!("start portal {name}"))?,
+            );
+            let pid = self.portal.last().unwrap().id();
+            wait_for(
+                Duration::from_secs(15),
+                || {
+                    if let super::private::UnreapedExit::Exited(status) =
+                        super::private::unreaped_exit(pid)
+                    {
+                        bail!("COSMIC portal {name} exited: {status}; inspect {log}");
+                    }
+                    match (name, bus_name) {
+                        ("pipewire", _) => Ok(pipewire_socket.exists()),
+                        (_, Some(bus_name)) => owned(bus_name),
+                        // WirePlumber has no readiness signal the portal needs.
+                        _ => Ok(true),
+                    }
+                },
+                &format!("COSMIC portal {name}"),
+            )?;
+        }
+        Ok(())
     }
     pub(crate) fn shutdown(&mut self) {
         if self.stopped {
             return;
         }
         self.stopped = true;
+        // The portal's services are clients of the compositor and the bus.
+        while let Some(mut child) = self.portal.pop() {
+            let group = -(child.id() as i32);
+            unsafe {
+                libc::kill(group, libc::SIGTERM);
+            }
+            let _ = wait_for(
+                Duration::from_secs(2),
+                || {
+                    Ok(!matches!(
+                        super::private::unreaped_exit(child.id()),
+                        super::private::UnreapedExit::Running
+                    ))
+                },
+                "COSMIC portal stop",
+            );
+            unsafe {
+                libc::kill(group, libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         self.lifetime.take();
         let socket = wayland_socket(&self.runtime).ok();
         if let Some(pid) = self
@@ -666,6 +1033,35 @@ impl Drop for CosmicSession {
         self.shutdown();
     }
 }
+/// The compositor must have created every requested output at its size and scale.
+fn check_outputs(requested: &[(u32, u32, f64)], outputs: &[WorkspaceOutput]) -> Result<()> {
+    if outputs.len() != requested.len() {
+        bail!(
+            "COSMIC has {} outputs, not the {} requested",
+            outputs.len(),
+            requested.len()
+        );
+    }
+    for (index, ((width, height, scale), output)) in requested.iter().zip(outputs).enumerate() {
+        // The first output's size comes from the parent and is read back as it is.
+        if index > 0 && (output.width, output.height) != (*width, *height) {
+            bail!(
+                "COSMIC output {} is {}x{}, not the requested {width}x{height}",
+                output.name,
+                output.width,
+                output.height
+            );
+        }
+        if (output.scale - scale).abs() > 0.5 / 256. {
+            bail!(
+                "COSMIC did not apply scale {scale} to output {}",
+                output.name
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn cleanup_stale_processes(pid: Option<u32>, dry_run: bool, actions: &mut Vec<String>) {
     if let Some(pid) = pid {
         cleanup_stale_process_pid(
@@ -680,6 +1076,115 @@ pub(crate) fn cleanup_stale_processes(pid: Option<u32>, dry_run: bool, actions: 
 
 #[cfg(test)]
 mod tests {
+    use super::{check_outputs, portal_parts_in, virtual_output_compositor_in};
+    use crate::workspace::WorkspaceOutput;
+    use std::{fs, path::Path};
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("awl-cosmic-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn only_a_compositor_that_reads_the_variable_gets_more_outputs() {
+        let dir = scratch("comp");
+        let stock = dir.join("stock");
+        fs::write(&stock, b"\x7fELF COSMIC_BACKEND winit").unwrap();
+        assert_eq!(
+            virtual_output_compositor_in(None, Some(stock.clone())),
+            None
+        );
+        // An empty prefix falls through to the installed compositor.
+        assert_eq!(
+            virtual_output_compositor_in(Some(&dir), Some(stock.clone())),
+            None
+        );
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let capable = dir.join("bin/cosmic-comp");
+        fs::write(&capable, b"\x7fELF\0COSMIC_WINIT_VIRTUAL_OUTPUTS\0").unwrap();
+        assert_eq!(
+            virtual_output_compositor_in(Some(&dir), Some(stock)),
+            Some(capable.clone())
+        );
+        // An installed compositor with the same support needs no prefix.
+        assert_eq!(
+            virtual_output_compositor_in(None, Some(capable.clone())),
+            Some(capable)
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_portal_names_each_missing_part() {
+        let dir = scratch("portal");
+        let services = dir.join("usr/libexec");
+        fs::create_dir_all(&services).unwrap();
+        let service_dirs = [services.as_path()];
+        let none = |_: &str| None;
+        let missing = portal_parts_in(None, &service_dirs, none).unwrap_err();
+        assert_eq!(missing.len(), 5, "{missing:?}");
+        for part in [
+            "pipewire",
+            "wireplumber",
+            "xdg-permission-store",
+            "xdg-desktop-portal ",
+            "xdg-desktop-portal-cosmic",
+        ] {
+            assert!(missing.iter().any(|m| m.contains(part)), "{part}");
+        }
+        for name in ["xdg-permission-store", "xdg-desktop-portal"] {
+            fs::write(services.join(name), b"").unwrap();
+        }
+        let on_path = |name: &str| Some(Path::new("/usr/bin").join(name));
+        // A backend without its description is not usable.
+        let prefix = dir.join("prefix");
+        fs::create_dir_all(prefix.join("libexec")).unwrap();
+        fs::write(prefix.join("libexec/xdg-desktop-portal-cosmic"), b"").unwrap();
+        let missing = portal_parts_in(Some(&prefix), &service_dirs, on_path).unwrap_err();
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].contains("xdg-desktop-portal-cosmic"));
+        let descriptions = prefix.join("share/xdg-desktop-portal/portals");
+        fs::create_dir_all(&descriptions).unwrap();
+        fs::write(descriptions.join("cosmic.portal"), b"[portal]\n").unwrap();
+        let parts = portal_parts_in(Some(&prefix), &service_dirs, on_path).unwrap();
+        assert_eq!(
+            parts.backend,
+            prefix.join("libexec/xdg-desktop-portal-cosmic")
+        );
+        assert_eq!(parts.description, descriptions.join("cosmic.portal"));
+        assert_eq!(parts.frontend, services.join("xdg-desktop-portal"));
+        assert_eq!(parts.pipewire, Path::new("/usr/bin/pipewire"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn every_requested_output_must_exist_at_its_size_and_scale() {
+        let output = |name: &str, width, height, scale| WorkspaceOutput {
+            name: name.into(),
+            x: 0,
+            y: 0,
+            width,
+            height,
+            scale,
+            logical_x: 0,
+            logical_y: 0,
+        };
+        let requested = [(3840, 2160, 2.0), (1280, 1920, 1.5)];
+        let created = [
+            output("WINIT-0", 3840, 2160, 2.0),
+            output("WINIT-1", 1280, 1920, 1.5),
+        ];
+        check_outputs(&requested, &created).unwrap();
+        // A stock compositor ignores the variable and has one output.
+        assert!(check_outputs(&requested, &created[..1]).is_err());
+        let wrong_size = [created[0].clone(), output("WINIT-1", 1280, 1000, 1.5)];
+        assert!(check_outputs(&requested, &wrong_size).is_err());
+        let wrong_scale = [created[0].clone(), output("WINIT-1", 1280, 1920, 1.0)];
+        assert!(check_outputs(&requested, &wrong_scale).is_err());
+    }
+
     #[test]
     fn compositor_log_keeps_interleaved_stdout_and_stderr() {
         let dir = std::env::temp_dir().join(format!("awl-cosmic-log-{}", std::process::id()));

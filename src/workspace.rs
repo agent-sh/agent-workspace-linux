@@ -10,7 +10,7 @@ use crate::control::{self, McpControlMode};
 use crate::desktop::{sanitize_window_id, DesktopControl};
 use crate::launch::resolve_executable_path;
 use crate::permissions::{load_mcp_permission_state, McpPermissionState};
-use crate::session::{SessionBackend, SessionSpec};
+use crate::session::{SessionBackend, SessionExtras, SessionSpec};
 use anyhow::{anyhow, bail, Context, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -140,6 +140,12 @@ pub struct DoctorReport {
     pub kwin_blockers: Vec<String>,
     pub ready_for_cosmic_workspace: bool,
     pub cosmic_blockers: Vec<String>,
+    /// More than one output in a COSMIC workspace (`--output`).
+    pub ready_for_cosmic_outputs: bool,
+    pub cosmic_output_blockers: Vec<String>,
+    /// A private desktop portal in a COSMIC workspace (`--portal`).
+    pub ready_for_cosmic_portal: bool,
+    pub cosmic_portal_blockers: Vec<String>,
     pub ready_for_host_viewer: bool,
     pub blockers: Vec<String>,
     pub viewer_blockers: Vec<String>,
@@ -185,6 +191,8 @@ pub struct WorkspaceStartOptions {
     pub user_acknowledged_hidden_workspace: bool,
     pub width: u32,
     pub height: u32,
+    /// More outputs and a desktop portal, for backends that have them.
+    pub extras: SessionExtras,
     /// Seconds after the workspace stops before its runtime directory is
     /// removed. `None` keeps it, which is the default.
     pub clean_after_seconds: Option<u64>,
@@ -205,6 +213,7 @@ impl Default for WorkspaceStartOptions {
             user_acknowledged_hidden_workspace: false,
             width: DEFAULT_WIDTH,
             height: DEFAULT_HEIGHT,
+            extras: SessionExtras::default(),
             clean_after_seconds: None,
             permissions_source: None,
         }
@@ -224,6 +233,7 @@ pub struct DaemonOptions {
     pub display: String,
     pub width: u32,
     pub height: u32,
+    pub extras: SessionExtras,
     pub runtime_dir: PathBuf,
     pub socket_path: PathBuf,
     pub xauthority_path: PathBuf,
@@ -257,6 +267,13 @@ pub struct WorkspaceStatus {
     pub display: String,
     pub width: u32,
     pub height: u32,
+    /// The outputs of a session with more than one, left to right. `width` and
+    /// `height` then span all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<WorkspaceOutput>,
+    /// Whether the session runs its own PipeWire and xdg-desktop-portal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub portal: bool,
     pub runtime_dir: PathBuf,
     pub socket_path: PathBuf,
     pub xauthority_path: PathBuf,
@@ -267,6 +284,22 @@ pub struct WorkspaceStatus {
     #[serde(default)]
     pub last_event_sequence: u64,
     pub apps: Vec<WorkspaceApp>,
+}
+
+/// One output of a session with several. `x`, `y`, `width` and `height` are
+/// physical pixels in workspace coordinates: outputs sit side by side at their
+/// own pixel size, whatever their scale. `logical_x` and `logical_y` are the
+/// output's position in the compositor's logical layout.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceOutput {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub logical_x: i32,
+    pub logical_y: i32,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -1175,7 +1208,18 @@ pub fn doctor_report() -> DoctorReport {
     let i3_blockers = crate::session::i3::blockers();
     let hyprland_blockers = crate::session::hyprland::blockers();
     let cosmic_blockers = crate::session::cosmic::blockers();
+    let with_cosmic = |extra: Vec<String>| {
+        let mut blockers = cosmic_blockers.clone();
+        blockers.extend(extra);
+        blockers
+    };
+    let cosmic_output_blockers = with_cosmic(crate::session::cosmic::multi_output_blockers());
+    let cosmic_portal_blockers = with_cosmic(crate::session::cosmic::portal_blockers());
     DoctorReport {
+        ready_for_cosmic_outputs: cosmic_output_blockers.is_empty(),
+        cosmic_output_blockers,
+        ready_for_cosmic_portal: cosmic_portal_blockers.is_empty(),
+        cosmic_portal_blockers,
         session_runtimes: crate::session::runtime::catalog(),
         ready_for_i3_workspace: i3_blockers.is_empty(),
         i3_blockers,
@@ -3348,6 +3392,8 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
             display: options.display,
             width: options.width,
             height: options.height,
+            outputs: session.outputs(),
+            portal: options.extras.portal,
             runtime_dir: options.runtime_dir,
             socket_path: options.socket_path,
             xauthority_path: options.xauthority_path,
@@ -3584,11 +3630,13 @@ fn workspace_start_preview(options: WorkspaceStartOptions) -> Result<WorkspaceSt
         .as_ref()
         .is_some_and(|status| !status.session.matches(options.session));
     options.session.validate()?;
+    options.extras.validate(options.session)?;
     let socket_path = workspace_socket_path(&id);
     let socket_path_error = validate_unix_socket_path(&socket_path)
         .err()
         .map(|error| error.to_string());
     let mut runtime_blockers = options.session.blockers();
+    runtime_blockers.extend(options.extras.blockers());
     if let Some(error) = &socket_path_error {
         runtime_blockers.push(error.clone());
     }
@@ -3691,7 +3739,9 @@ fn prepare_workspace_start(options: WorkspaceStartOptions) -> Result<WorkspaceSt
         );
     }
     options.session.validate()?;
-    let blockers = options.session.blockers();
+    options.extras.validate(options.session)?;
+    let mut blockers = options.session.blockers();
+    blockers.extend(options.extras.blockers());
     if !blockers.is_empty() {
         bail!("workspace runtime is not ready: {}", blockers.join("; "));
     }
@@ -3743,6 +3793,7 @@ fn prepare_workspace_start(options: WorkspaceStartOptions) -> Result<WorkspaceSt
         display,
         width: options.width,
         height: options.height,
+        extras: options.extras,
         runtime_dir,
         socket_path,
         xauthority_path,
@@ -3799,6 +3850,12 @@ fn daemon_command(options: &DaemonOptions, detached: bool) -> Result<Command> {
         daemon.arg("--session-version").arg(version.to_string());
     }
     daemon.arg("--scale").arg(options.session.scale.to_string());
+    for output in &options.extras.outputs {
+        daemon.arg("--output").arg(output.to_string());
+    }
+    if options.extras.portal {
+        daemon.arg("--portal");
+    }
     if let Some(purpose) = &options.purpose {
         daemon.arg("--purpose").arg(purpose);
     }
@@ -9996,6 +10053,8 @@ mod tests {
             display: ":90".to_string(),
             width: 1280,
             height: 720,
+            outputs: Vec::new(),
+            portal: false,
             runtime_dir: PathBuf::from("/tmp/qa-ws"),
             socket_path: PathBuf::from("/tmp/qa-ws/control.sock"),
             xauthority_path: PathBuf::from("/tmp/qa-ws/Xauthority"),

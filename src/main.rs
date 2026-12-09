@@ -1224,6 +1224,17 @@ fn parse_start_options(args: &[String]) -> Result<ParsedStartOptions> {
                 height_explicit = true;
                 index += 2;
             }
+            "--output" => {
+                options
+                    .extras
+                    .outputs
+                    .push(value_after(args, index, "--output")?.parse()?);
+                index += 2;
+            }
+            "--portal" => {
+                options.extras.portal = true;
+                index += 1;
+            }
             flag => bail!("unknown workspace start option '{flag}'"),
         }
     }
@@ -1243,6 +1254,7 @@ fn parse_start_options(args: &[String]) -> Result<ParsedStartOptions> {
         options.session.version = version;
     }
     options.session.validate()?;
+    options.extras.validate(options.session)?;
     Ok(ParsedStartOptions {
         options,
         profile_id,
@@ -4302,6 +4314,7 @@ fn parse_daemon_options(args: Vec<String>) -> Result<DaemonOptions> {
     let mut clean_after_seconds = None;
     let mut protocol = None;
     let mut user_acknowledged_hidden_workspace = false;
+    let mut extras = session::SessionExtras::default();
     let mut index = 0;
 
     while index < args.len() {
@@ -4403,6 +4416,16 @@ fn parse_daemon_options(args: Vec<String>) -> Result<DaemonOptions> {
                 )?)?;
                 index += 2;
             }
+            "--output" => {
+                extras
+                    .outputs
+                    .push(value_after(&args, index, "--output")?.parse()?);
+                index += 2;
+            }
+            "--portal" => {
+                extras.portal = true;
+                index += 1;
+            }
             flag => bail!("unknown daemon option '{flag}'"),
         }
     }
@@ -4421,6 +4444,7 @@ fn parse_daemon_options(args: Vec<String>) -> Result<DaemonOptions> {
     }
     session.version = version;
     session.validate()?;
+    extras.validate(session)?;
     Ok(DaemonOptions {
         id,
         session,
@@ -4433,6 +4457,7 @@ fn parse_daemon_options(args: Vec<String>) -> Result<DaemonOptions> {
         display: display.context("daemon missing --display")?,
         width: width.context("daemon missing --width")?,
         height: height.context("daemon missing --height")?,
+        extras,
         runtime_dir: runtime_dir.context("daemon missing --runtime-dir")?,
         socket_path: socket_path.context("daemon missing --socket")?,
         xauthority_path: xauthority_path.context("daemon missing --xauthority")?,
@@ -4494,7 +4519,7 @@ Usage:
   agent-workspace-linux profile template project-dev [--id ID] [--host-path PATH]
   agent-workspace-linux profile template chrome [--id ID] [--browser-path PATH]
   agent-workspace-linux profile template browser-session [--id ID] [--browser-path PATH] --user-data-dir PATH
-  agent-workspace-linux workspace start [--dry-run] --ack-hidden-workspace [--foreground] [--profile PROFILE] [--id ID] [--purpose TEXT] [--clean-after SECONDS] [--session x11|kwin|gnome|i3|hyprland|cosmic] [--session-version VERSION|host] [--scale N] [--width PX] [--height PX]
+  agent-workspace-linux workspace start [--dry-run] --ack-hidden-workspace [--foreground] [--profile PROFILE] [--id ID] [--purpose TEXT] [--clean-after SECONDS] [--session x11|kwin|gnome|i3|hyprland|cosmic] [--session-version VERSION|host] [--scale N] [--width PX] [--height PX] [--output WIDTHxHEIGHT[@SCALE]]... [--portal]
   agent-workspace-linux workspace open-profile [--dry-run] [--ack-hidden-workspace] --profile PROFILE [--setup] [--setup-timeout-ms N] [--setup-kill-on-timeout] [--startup-wait-window] [--startup-window-timeout-ms N] [--startup-screenshot-window] [--id ID] [--purpose TEXT] [--clean-after SECONDS] [--session x11|kwin|gnome|i3|hyprland|cosmic] [--session-version VERSION|host] [--scale N] [--width PX] [--height PX]
   agent-workspace-linux workspace list
   agent-workspace-linux workspace cleanup [--id ID] [--dry-run]
@@ -4692,6 +4717,41 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("must be x11"));
+    }
+
+    #[test]
+    fn start_takes_more_outputs_and_a_portal_only_for_cosmic() {
+        let parsed = parse_start_options(&args(&[
+            "--session",
+            "cosmic",
+            "--scale",
+            "2",
+            "--output",
+            "1280x1920@1.5",
+            "--output",
+            "800x600",
+            "--portal",
+        ]))
+        .unwrap();
+        let extras = &parsed.options.extras;
+        assert!(extras.portal);
+        assert_eq!(extras.outputs.len(), 2);
+        assert_eq!(extras.outputs[0].to_string(), "1280x1920@1.5");
+        assert_eq!(extras.outputs[1].scale, 1.0);
+        assert!(parse_start_options(&args(&["--session", "cosmic"]))
+            .unwrap()
+            .options
+            .extras
+            .is_empty());
+        for rejected in [
+            args(&["--output", "800x600"]),
+            args(&["--portal"]),
+            args(&["--session", "kwin", "--portal"]),
+            args(&["--session", "cosmic", "--output", "800"]),
+            args(&["--session", "cosmic", "--output"]),
+        ] {
+            assert!(parse_start_options(&rejected).is_err(), "{rejected:?}");
+        }
     }
 
     #[test]

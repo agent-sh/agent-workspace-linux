@@ -6559,6 +6559,8 @@ mod tests {
             display: display.to_string(),
             width: 1280,
             height: 800,
+            outputs: Vec::new(),
+            portal: false,
             runtime_dir: PathBuf::from(format!("/tmp/{id}")),
             socket_path: PathBuf::from(format!("/tmp/{id}/control.sock")),
             xauthority_path: PathBuf::from(format!("/tmp/{id}/Xauthority")),

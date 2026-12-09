@@ -850,7 +850,7 @@ impl AgentWorkspaceLinux {
 
     #[tool(
         name = "workspace_start",
-        description = "Start an agent workspace with its own display and control IPC socket. By default, when this MCP process is not --headless and workspace_doctor.ready_for_host_viewer=true, the tool also opens the small host-visible GPUI viewer immediately; set open_viewer=false to explicitly opt out. Set dry_run=true for a pre-daemon approval preview: it checks acknowledgement and runtime requirements without creating a runtime directory, daemon, display, viewer, or apps. Dry-run responses include an approval bundle for UI confirmation. Set acknowledge_hidden_workspace=true to confirm the user knows this creates a separate agent-controlled environment. Optional purpose records a human-readable reason in status and the start event. Optional session selects x11 (Xvfb with Openbox), kwin (native Wayland, KWin 6.6+), gnome (native Wayland, host GNOME 48 through 51 or prepared version=46), i3 (private X11), hyprland (native Wayland, private KWin renderer), or cosmic (native Wayland, private software Weston parent), with optional output scale for Wayland; an explicit session overrides the profile, which overrides the default. Apps in the workspace run as the user, with the user's files and network. Host runtimes also relay keyring and SSH agent access; prepared GNOME 46 does not relay host session services; it is not a sandbox.",
+        description = "Start an agent workspace with its own display and control IPC socket. By default, when this MCP process is not --headless and workspace_doctor.ready_for_host_viewer=true, the tool also opens the small host-visible GPUI viewer immediately; set open_viewer=false to explicitly opt out. Set dry_run=true for a pre-daemon approval preview: it checks acknowledgement and runtime requirements without creating a runtime directory, daemon, display, viewer, or apps. Dry-run responses include an approval bundle for UI confirmation. Set acknowledge_hidden_workspace=true to confirm the user knows this creates a separate agent-controlled environment. Optional purpose records a human-readable reason in status and the start event. Optional session selects x11 (Xvfb with Openbox), kwin (native Wayland, KWin 6.6+), gnome (native Wayland, host GNOME 48 through 51 or prepared version=46), i3 (private X11), hyprland (native Wayland, private KWin renderer), or cosmic (native Wayland, private software Weston parent), with optional output scale for Wayland; an explicit session overrides the profile, which overrides the default. For cosmic only, outputs adds outputs beside the first one, each with its own pixel size and scale, and portal=true runs a private PipeWire and xdg-desktop-portal in the workspace; workspace_doctor reports what either lacks. Apps in the workspace run as the user, with the user's files and network. Host runtimes also relay keyring and SSH agent access; prepared GNOME 46 does not relay host session services; it is not a sandbox.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -9942,6 +9942,14 @@ struct WorkspaceStartParams {
     open_viewer: Option<bool>,
     #[serde(default)]
     viewer_always_on_top: bool,
+    /// COSMIC only: outputs beside the first one, which `width`, `height` and
+    /// `session.scale` describe. Each has its own pixel size and scale.
+    #[serde(default)]
+    outputs: Vec<crate::session::OutputSpec>,
+    /// COSMIC only: run a private PipeWire and xdg-desktop-portal in the
+    /// workspace, for apps that capture or control the screen through portals.
+    #[serde(default)]
+    portal: bool,
 }
 
 impl WorkspaceStartParams {
@@ -9968,6 +9976,11 @@ impl WorkspaceStartParams {
             options.height = height;
         }
         options.session = SessionSpec::resolve(self.session, Some(options.session));
+        options.extras = crate::session::SessionExtras {
+            outputs: self.outputs,
+            portal: self.portal,
+        };
+        options.extras.validate(options.session)?;
         options.user_acknowledged_hidden_workspace = self.acknowledge_hidden_workspace;
         Ok(options)
     }
@@ -11762,6 +11775,8 @@ mod tests {
             display: ":90".to_string(),
             width: 1280,
             height: 720,
+            outputs: Vec::new(),
+            portal: false,
             runtime_dir: PathBuf::from("/tmp/agent-workspace-linux/default"),
             socket_path: PathBuf::from("/tmp/agent-workspace-linux/default/control.sock"),
             xauthority_path: PathBuf::from("/tmp/agent-workspace-linux/default/Xauthority"),

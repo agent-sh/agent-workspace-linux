@@ -848,6 +848,8 @@ mod tests {
             display: ":90".to_string(),
             width: 1280,
             height: 720,
+            outputs: Vec::new(),
+            portal: false,
             runtime_dir: PathBuf::from("/tmp/x11-test"),
             socket_path: PathBuf::from("/tmp/x11-test/control.sock"),
             xauthority_path: PathBuf::from("/tmp/x11-test/Xauthority"),

@@ -285,6 +285,105 @@ fn default_scale() -> f64 {
     1.0
 }
 
+/// Most outputs a session may add beside its first one.
+pub const MAX_EXTRA_OUTPUTS: usize = 3;
+const MAX_OUTPUT_SIDE: u32 = 8192;
+
+/// One more output beside the session's first one, in physical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OutputSpec {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default = "default_scale", skip_serializing_if = "is_default_scale")]
+    pub scale: f64,
+}
+
+impl OutputSpec {
+    pub fn validate(self) -> Result<()> {
+        if self.width == 0 || self.height == 0 {
+            bail!("output dimensions must be positive");
+        }
+        if self.width > MAX_OUTPUT_SIDE || self.height > MAX_OUTPUT_SIDE {
+            bail!("output dimensions must be at most {MAX_OUTPUT_SIDE} pixels");
+        }
+        if !self.scale.is_finite() || self.scale <= 0.0 {
+            bail!("output scale must be finite and positive");
+        }
+        Ok(())
+    }
+}
+
+/// `WIDTHxHEIGHT` or `WIDTHxHEIGHT@SCALE`, as `--output` takes it.
+impl FromStr for OutputSpec {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let invalid = || anyhow::anyhow!("output must be WIDTHxHEIGHT or WIDTHxHEIGHT@SCALE");
+        let (size, scale) = match value.split_once('@') {
+            Some((size, scale)) => (size, scale.parse::<f64>().map_err(|_| invalid())?),
+            None => (value, default_scale()),
+        };
+        let (width, height) = size.split_once(['x', 'X']).ok_or_else(invalid)?;
+        let output = Self {
+            width: width.parse().map_err(|_| invalid())?,
+            height: height.parse().map_err(|_| invalid())?,
+            scale,
+        };
+        output.validate()?;
+        Ok(output)
+    }
+}
+
+impl fmt::Display for OutputSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}x{}@{}", self.width, self.height, self.scale)
+    }
+}
+
+/// Opt-in parts of a session that only some backends have. The default is a
+/// session with one output and no desktop portal.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionExtras {
+    /// Outputs beside the first one, laid out left to right after it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<OutputSpec>,
+    /// A private PipeWire and xdg-desktop-portal on the workspace buses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub portal: bool,
+}
+
+impl SessionExtras {
+    pub fn is_empty(&self) -> bool {
+        self.outputs.is_empty() && !self.portal
+    }
+
+    pub fn validate(&self, session: SessionSpec) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        if session.backend != SessionBackend::Cosmic || session.version.is_some() {
+            bail!("more outputs and the desktop portal need the host cosmic session");
+        }
+        if self.outputs.len() > MAX_EXTRA_OUTPUTS {
+            bail!("a session takes at most {MAX_EXTRA_OUTPUTS} outputs beside its first one");
+        }
+        self.outputs.iter().try_for_each(|output| output.validate())
+    }
+
+    /// What this host lacks for the requested extras, beyond the session's own
+    /// blockers.
+    pub fn blockers(&self) -> Vec<String> {
+        let mut blockers = Vec::new();
+        if !self.outputs.is_empty() {
+            blockers.extend(cosmic::multi_output_blockers());
+        }
+        if self.portal {
+            blockers.extend(cosmic::portal_blockers());
+        }
+        blockers
+    }
+}
+
 pub(crate) enum Session {
     X11(x11::X11Session),
     Kwin(kwin::KwinSession),
@@ -306,6 +405,13 @@ impl Session {
             Self::Gnome(s) => s.pid(),
             Self::Hyprland(s) => s.pid(),
             Self::Cosmic(s) => s.pid(),
+        }
+    }
+    /// The session's outputs when it has more than one, left to right.
+    pub fn outputs(&self) -> Vec<crate::workspace::WorkspaceOutput> {
+        match self {
+            Self::Cosmic(s) => s.outputs(),
+            _ => Vec::new(),
         }
     }
     pub fn shutdown(&mut self) {
@@ -370,6 +476,60 @@ mod tests {
         session.backend = SessionBackend::X11;
         session.scale = 1.5;
         assert!(session.validate().is_err());
+    }
+
+    #[test]
+    fn outputs_parse_as_size_with_an_optional_scale() {
+        let plain: OutputSpec = "1280x1920".parse().unwrap();
+        assert_eq!((plain.width, plain.height, plain.scale), (1280, 1920, 1.0));
+        let scaled: OutputSpec = "1280x1920@1.5".parse().unwrap();
+        assert_eq!(scaled.scale, 1.5);
+        assert_eq!(scaled.to_string().parse::<OutputSpec>().unwrap(), scaled);
+        for invalid in [
+            "",
+            "1280",
+            "1280x",
+            "x1920",
+            "0x1920",
+            "1280x1920@",
+            "1280x1920@0",
+            "1280x1920@nan",
+            "9000x100",
+            "1280x1920@1.5@2",
+        ] {
+            assert!(invalid.parse::<OutputSpec>().is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn extras_need_the_host_cosmic_session() {
+        let output: OutputSpec = "800x600@2".parse().unwrap();
+        let cosmic: SessionSpec = "cosmic".parse().unwrap();
+        assert!(SessionExtras::default()
+            .validate(SessionSpec::default())
+            .is_ok());
+        for extras in [
+            SessionExtras {
+                outputs: vec![output],
+                portal: false,
+            },
+            SessionExtras {
+                outputs: vec![],
+                portal: true,
+            },
+        ] {
+            assert!(extras.validate(cosmic).is_ok());
+            for backend in ["x11", "i3", "kwin", "gnome", "hyprland"] {
+                assert!(extras.validate(backend.parse().unwrap()).is_err());
+            }
+        }
+        let many = SessionExtras {
+            outputs: vec![output; MAX_EXTRA_OUTPUTS + 1],
+            portal: false,
+        };
+        assert!(many.validate(cosmic).is_err());
+        let json = serde_json::to_value(SessionExtras::default()).unwrap();
+        assert_eq!(json, serde_json::json!({}));
     }
 
     #[test]
