@@ -1635,12 +1635,15 @@ pub fn cleanup_stale_workspaces(id: Option<String>, dry_run: bool) -> Result<Wor
         }
 
         match remove_stale_runtime(&workspace.runtime_dir) {
-            Ok(()) => removed.push(WorkspaceCleanupEntry {
-                id: workspace.id,
-                runtime_dir: workspace.runtime_dir,
-                reason: "removed stale workspace runtime".to_string(),
-                process_cleanup,
-            }),
+            Ok(()) => {
+                remove_workspace_lock(&workspace.runtime_dir);
+                removed.push(WorkspaceCleanupEntry {
+                    id: workspace.id,
+                    runtime_dir: workspace.runtime_dir,
+                    reason: "removed stale workspace runtime".to_string(),
+                    process_cleanup,
+                })
+            }
             Err(error) => skipped.push(WorkspaceCleanupEntry {
                 id: workspace.id,
                 runtime_dir: workspace.runtime_dir,
@@ -3542,9 +3545,11 @@ fn refresh_session_outputs(status: &mut WorkspaceStatus) {
 
 /// Held while a runtime directory is created and recorded, and while a timer
 /// checks and removes one. The file sits beside the workspace directory, so
-/// removing that directory cannot take the lock with it.
+/// removing that directory cannot take the lock with it; whoever removes the
+/// directory removes the file last, while holding the lock.
 struct WorkspaceLock {
-    _file: fs::File,
+    file: fs::File,
+    path: PathBuf,
 }
 
 impl WorkspaceLock {
@@ -3563,21 +3568,47 @@ impl WorkspaceLock {
             .context("workspace runtime directory has no parent")?;
         let path = base.join(format!("{name}.lock"));
         use std::os::unix::fs::OpenOptionsExt;
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .with_context(|| format!("failed to open {}", path.display()))?;
         use std::os::unix::io::AsRawFd;
-        // Both sides hold it briefly, so waiting is the whole point.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(io::Error::last_os_error())
-                .with_context(|| format!("failed to lock {}", path.display()));
+        loop {
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&path)
+                .with_context(|| format!("failed to open {}", path.display()))?;
+            // Both sides hold it briefly, so waiting is the whole point.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return Err(io::Error::last_os_error())
+                    .with_context(|| format!("failed to lock {}", path.display()));
+            }
+            // The previous holder may have removed the file while this waited.
+            // A lock on a removed file excludes nobody who opens the path
+            // afterwards, so only a lock on the file now at the path counts.
+            let held = file.metadata()?;
+            if fs::symlink_metadata(&path)
+                .is_ok_and(|current| current.dev() == held.dev() && current.ino() == held.ino())
+            {
+                return Ok(Self { file, path });
+            }
         }
-        Ok(Self { _file: file })
+    }
+
+    /// Remove the lock file and release the lock. Only for a workspace whose
+    /// runtime directory is gone: the next start creates both again.
+    fn remove(self) {
+        let _ = fs::remove_file(&self.path);
+        drop(self.file);
+    }
+}
+
+/// Remove the lock file a removed runtime directory leaves beside it.
+fn remove_workspace_lock(runtime_dir: &Path) {
+    if let Ok(lock) = WorkspaceLock::acquire(runtime_dir) {
+        if !runtime_dir.exists() {
+            lock.remove();
+        }
     }
 }
 
@@ -3626,12 +3657,18 @@ pub fn run_runtime_cleanup(args: Vec<String>) -> Result<()> {
 /// Check and remove under the lock a start holds while it prepares the folder,
 /// so a start cannot land between the two. Returns whether the folder went.
 fn remove_runtime_of_run(runtime_dir: &Path, session_id: &str) -> Result<bool> {
-    let _lock = WorkspaceLock::acquire(runtime_dir)?;
+    let lock = WorkspaceLock::acquire(runtime_dir)?;
     if !runtime_belongs_to_run(runtime_dir, session_id) {
+        // Taking the lock created its file; nothing is left to guard when
+        // the directory is already gone.
+        if !runtime_dir.exists() {
+            lock.remove();
+        }
         return Ok(false);
     }
     remove_stale_runtime(runtime_dir)
         .with_context(|| format!("failed to remove {}", runtime_dir.display()))?;
+    lock.remove();
     Ok(true)
 }
 
@@ -9931,12 +9968,48 @@ mod tests {
             "restart keeps its folder"
         );
 
+        assert!(runtime.with_file_name("ws.lock").exists());
         assert!(remove_runtime_of_run(&runtime, "run-b").expect("own timer"));
         assert!(!runtime.exists());
-        // The lock sits beside the folder, so removing the folder leaves it.
-        assert!(runtime.with_file_name("ws.lock").exists());
+        // PR 237 review: the lock file stayed behind for ever. It goes with
+        // the folder, and a timer that finds nothing leaves nothing either.
+        assert!(!runtime.with_file_name("ws.lock").exists());
         assert!(!remove_runtime_of_run(&runtime, "run-b").expect("already gone"));
+        assert!(!runtime.with_file_name("ws.lock").exists());
+        // A start after that takes a fresh lock.
+        start("run-c");
+        assert!(runtime.with_file_name("ws.lock").exists());
+        // A late timer of an earlier run keeps the new run's folder and lock.
+        assert!(!remove_runtime_of_run(&runtime, "run-b").expect("late timer"));
+        assert!(runtime.with_file_name("ws.lock").exists());
 
+        fs::remove_dir_all(&scratch).expect("remove scratch");
+    }
+
+    #[test]
+    fn a_lock_removed_while_another_waits_is_taken_again_at_its_path() {
+        let scratch = clean_after_scratch("clean-relock");
+        let runtime = scratch
+            .join("root")
+            .join("agent-workspace-linux")
+            .join("ws");
+        let lock_path = runtime.with_file_name("ws.lock");
+        let first = WorkspaceLock::acquire(&runtime).expect("first lock");
+        let waiting = {
+            let runtime = runtime.clone();
+            thread::spawn(move || WorkspaceLock::acquire(&runtime).expect("second lock"))
+        };
+        // Let the second open the file and block on it.
+        thread::sleep(Duration::from_millis(200));
+        assert!(!waiting.is_finished());
+        first.remove();
+        let second = waiting.join().expect("waiter");
+        // Its lock is on the file now at the path, not on the removed one,
+        // so a third taker has to wait for it.
+        let at_path = fs::metadata(&lock_path).expect("lock file exists again");
+        let held = second.file.metadata().expect("held file");
+        assert_eq!((at_path.dev(), at_path.ino()), (held.dev(), held.ino()));
+        drop(second);
         fs::remove_dir_all(&scratch).expect("remove scratch");
     }
 
