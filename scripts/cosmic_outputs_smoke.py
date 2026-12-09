@@ -233,6 +233,19 @@ def main():
         straddling = move(1700, 150)
         at(straddling, 1700, 150, 0)
         shown(straddling, first)
+        # As near the right and bottom edges as COSMIC places a window: the
+        # pointer drops it outside the strip along the edge where a drop
+        # tiles it. 32 logical units of the window stay on the output.
+        for x, y in ((1800, 150), (1856, 150), (100, 1000), (100, 1016)):
+            placed = move(x, y)
+            at(placed, x, y, 0)
+            assert (placed["width"], placed["height"]) == size, placed
+            shown(placed, first)
+        # Nearer than that is refused, and the window stays as it is.
+        for x, y in ((1858, 150), (1900, 150), (100, 1018), (100, 1070)):
+            workspace("move-window", window["id"], x, y, expected=False)
+            kept = [w for w in workspace("windows")["windows"] if w["id"] == window["id"]][0]["geometry"]
+            assert kept == placed, (x, y, kept, placed)
 
         # Across to the second output: 300,150 pixels into it.
         moved = move(1920 + 300, 150)

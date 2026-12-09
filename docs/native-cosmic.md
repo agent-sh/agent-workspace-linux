@@ -66,8 +66,23 @@ COSMIC_COMP_SRC=/path/to/compositor/source scripts/cosmic_extras.sh comp
 ```
 
 The script builds that directory as it finds it and installs the result into
-the prefix. It downloads no source, checks nothing out and applies no patch.
-It writes nothing into the directory: cargo's target directory is under
+the prefix. It downloads nothing, checks nothing out and applies no patch: it
+runs `cargo build --locked` in the directory, and cargo gets the crates that
+the directory's `Cargo.lock` names unless you vendor them or set
+`CARGO_NET_OFFLINE=true`. The compositor links libdisplay-info. Where
+`pkg-config` does not find its development package, install it, or unpack it
+yourself and name the directory:
+
+```
+COSMIC_LIBDISPLAY_INFO_DEV=/path/to/unpacked/libdisplay-info-dev \
+  COSMIC_COMP_SRC=/path/to/compositor/source scripts/cosmic_extras.sh comp
+```
+
+The directory holds the package's files under `usr/`, as `dpkg -x` leaves
+them. The script copies it into its build directory and stops with a message
+when neither is there.
+
+It writes nothing into a directory you supply: cargo's target directory is under
 `~/.cache/agent-workspace-linux/cosmic-extras` (`COSMIC_EXTRAS_WORK_DIR` moves
 it), one per source directory. `COSMIC_EXTRAS_CARGO` picks the cargo command,
 for example `"cargo +1.93.1"`; by default the source's own toolchain file
@@ -110,6 +125,19 @@ Limits:
 - On the last pixel column or row of an output the pointer stops up to half a
   logical unit short of the pixel asked for: COSMIC reports a pointer nearer
   the edge on the next output, or on none. This holds with one output too.
+- COSMIC tiles a window that is dropped with the pointer within 32 logical
+  units of an output's right or bottom edge. `move-window` holds the window
+  where the drop is outside that strip. A position that leaves less than 32
+  logical units of the window on its output, to the right or downwards, is
+  refused, and the window stays where it was. This holds with one output too.
+- `resize-window` drags the window's bottom-right quarter, so that quarter
+  must be on the window's output before and after: a window whose
+  bottom-right quarter is past the output's edge is refused until it is moved
+  back, and a window cannot be grown from a corner that is not drawn. The
+  error says so.
+- An output disabled inside the session leaves the layout and the others
+  close up: `status`, screenshots and input follow, and COSMIC moves its
+  windows to an output that is left.
 - The compositor must not render a disabled output. One that does logs a
   render failure in a tight loop once `WINIT-0` is disabled.
 - The GPUI viewer was not exercised with more than one output.
@@ -182,8 +210,9 @@ the winit flip only as PipeWire video-transform metadata.
 
 `scripts/cosmic_outputs_smoke.py` checks two outputs on the host: layout,
 screenshot size, a window moved down past the shorter output, resized over the
-boundary, moved to the first output's edge and across, each compared with the
-screenshot, clicks and the pointer on both outputs including their last pixel
+boundary, moved to the first output's edge, as near its right and bottom
+edges as COSMIC places a window, and across, each compared with the
+screenshot, a refused move nearer the edge that leaves the window alone, clicks and the pointer on both outputs including their last pixel
 column and row, a refused start with other outputs, and, when the portal is
 available, a ScreenCast of both outputs. It leaves no runtime directory, lock
 or scratch file.

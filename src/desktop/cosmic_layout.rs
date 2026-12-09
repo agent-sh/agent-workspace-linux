@@ -12,6 +12,16 @@ use anyhow::{bail, Context, Result};
 /// edge that is the next output, or none. Input stays this far inside.
 const POINTER_EDGE: f64 = 0.5 + 1.0 / 64.0;
 
+/// COSMIC tiles a floating window that is dropped with the pointer this near
+/// an edge of the output under it, in logical units, instead of placing it:
+/// 31 units from the right or bottom edge tiles, 32 does not, at scale 2 and
+/// at 1.5.
+pub(crate) const EDGE_TILE: f64 = 32.0;
+
+/// How far from an output's edges a move keeps the pointer where the window
+/// leaves it the choice.
+const EDGE_CLEAR: f64 = 48.0;
+
 /// Size of an output in the compositor's logical layout, rounded as COSMIC does.
 pub(crate) fn logical_size(mode: (i32, i32), scale: f64) -> (i32, i32) {
     (
@@ -26,7 +36,8 @@ pub(crate) type LogicalRect = (f64, f64, f64, f64);
 /// Which part of a window the pointer may hold for a drag.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Hold {
-    /// Anywhere in the window, in the middle of what can be held.
+    /// Anywhere in the window: the middle of what can be held, moved as far
+    /// as needed to end clear of the edges of the output the drag ends on.
     Anywhere,
     /// In the bottom-right quarter, as near that corner as possible: COSMIC
     /// resizes the corner of the quarter the pointer is in.
@@ -170,6 +181,16 @@ impl Layout {
         self.outputs[output.min(self.outputs.len() - 1)].scale
     }
 
+    /// How far a logical point on `output` is from the nearest edge of it.
+    pub(crate) fn edge_distance(&self, point: (f64, f64), output: usize) -> f64 {
+        let (left, top, right, bottom) =
+            Self::logical_bounds(&self.outputs[output.min(self.outputs.len() - 1)]);
+        (point.0 - left)
+            .min(right - point.0)
+            .min(point.1 - top)
+            .min(bottom - point.1)
+    }
+
     /// How far into a window of `size` the pointer can hold it while the
     /// window's corner goes from `from` to `to`. The held point starts on
     /// output `start`, the one the window is on: no other output shows the
@@ -228,8 +249,23 @@ impl Layout {
             }
             let room = (x.1 - x.0).min(y.1 - y.0);
             if best.is_none_or(|(most, _)| room > most) {
+                // The offset in `range` that ends the drag clear of the
+                // output's edges: the nearest such to the middle, or the one
+                // farthest from an edge when none is clear.
+                let clear = |range: (f64, f64), to: f64, bounds: (f64, f64)| {
+                    let low = range.0.max(bounds.0 + EDGE_CLEAR - to);
+                    let high = range.1.min(bounds.1 - EDGE_CLEAR - to);
+                    if low <= high {
+                        ((range.0 + range.1) / 2.0).clamp(low, high)
+                    } else {
+                        ((bounds.0 + bounds.1) / 2.0 - to).clamp(range.0, range.1)
+                    }
+                };
                 let point = match hold {
-                    Hold::Anywhere => ((x.0 + x.1) / 2.0, (y.0 + y.1) / 2.0),
+                    Hold::Anywhere => (
+                        clear(x, to.0, (end.0, end.2)),
+                        clear(y, to.1, (end.1, end.3)),
+                    ),
                     Hold::BottomRight => (x.1, y.1),
                 };
                 best = Some((room, point));
@@ -241,7 +277,7 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
-    use super::{logical_size, Hold, Layout};
+    use super::{logical_size, Hold, Layout, EDGE_TILE};
     use crate::workspace::WorkspaceOutput;
 
     fn output(index: i32, x: i32, size: (u32, u32), scale: f64, logical_x: i32) -> WorkspaceOutput {
@@ -517,6 +553,42 @@ mod tests {
                 None
             );
         }
+    }
+
+    // PR 237 review: the middle of what can be held of a window near the
+    // right or bottom edge is inside COSMIC's edge-tiling zone, so the drop
+    // tiled the window while a point farther from the edge was free.
+    #[test]
+    fn a_move_drops_the_window_clear_of_the_tiling_edge_when_it_can() {
+        let layout = layout();
+        let (from, size) = ((300.0, 67.0), (360.0, 240.0));
+        let drop = |to: (f64, f64), on: usize| {
+            let hold = layout
+                .hold(from, to, size, Hold::Anywhere, (0, Some(on)))
+                .unwrap();
+            layout.edge_distance((to.0 + hold.0, to.1 + hold.1), on)
+        };
+        // Pixels 1800,150 and 100,1000 on the first output; 3100,150 and
+        // 2220,1850 on the second.
+        for (to, on) in [
+            ((900.0, 75.0), 0),
+            ((50.0, 500.0), 0),
+            ((1747.0, 100.0), 1),
+            ((1160.0, 1233.0), 1),
+        ] {
+            assert!(drop(to, on) >= EDGE_TILE, "{to:?}: {}", drop(to, on));
+        }
+        // With room on every side the window is held in its middle.
+        assert_eq!(
+            layout.hold(from, (100.0, 100.0), size, Hold::Anywhere, (0, Some(0))),
+            Some((179.5, 119.5))
+        );
+        // 32 units of the window on the output is the least that is placed.
+        assert!(drop((928.0, 75.0), 0) >= EDGE_TILE);
+        assert!(drop((929.0, 75.0), 0) < EDGE_TILE);
+        assert!(drop((50.0, 508.0), 0) >= EDGE_TILE);
+        assert!(drop((50.0, 509.0), 0) < EDGE_TILE);
+        assert!(drop((1160.0, 1249.0), 1) < EDGE_TILE);
     }
 
     #[test]

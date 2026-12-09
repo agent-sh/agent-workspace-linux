@@ -1,6 +1,6 @@
 //! COSMIC native desktop control. Geometry and confirmations come from the compositor.
 use super::{
-    cosmic_layout::{Hold, Layout, LogicalRect},
+    cosmic_layout::{Hold, Layout, LogicalRect, EDGE_TILE},
     resolve_screenshot_path, resolve_window_screenshot_path, DesktopControl,
 };
 use crate::{
@@ -285,12 +285,16 @@ impl DesktopControl for CosmicDesktopControl<'_> {
                 (on, Some(destination)),
             )
             .context("COSMIC can only move a window to where part of it stays on screen")?;
-        self.logical_gesture(
-            (left + hold.0, top + hold.1),
-            (target.0 + hold.0, target.1 + hold.1),
-            1,
-            true,
-        )?;
+        let drop = (target.0 + hold.0, target.1 + hold.1);
+        // Dropped that near an edge the window would be tiled, not placed.
+        if layout.edge_distance(drop, destination) < EDGE_TILE {
+            bail!(
+                "COSMIC tiles a window dropped with the pointer within {EDGE_TILE} logical units \
+                 of an output's edge, and a window at {x},{y} can only be held that near one; \
+                 leave more of it on the output"
+            );
+        }
+        self.logical_gesture((left + hold.0, top + hold.1), drop, 1, true)?;
         self.wait_window(id, "move", |w| {
             near(&w["logical"]["x"], target.0)
                 && near(&w["logical"]["y"], target.1)
