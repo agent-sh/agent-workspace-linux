@@ -113,6 +113,13 @@ display_info() {
       "libdisplay-info library." >&2
     exit 1
   fi
+  # The built compositor has no rpath, so it loads the library from the
+  # system at run time, not from the given directory.
+  if ! /sbin/ldconfig -p 2>/dev/null | grep -q 'libdisplay-info\.so\.'; then
+    echo "The system has no libdisplay-info library to load at run time: install the" \
+      "libdisplay-info runtime package. COSMIC_LIBDISPLAY_INFO_DEV is used only to build." >&2
+    exit 1
+  fi
   # Work on a copy: the .pc file is pointed at it and nothing is written
   # into your directory.
   rm -rf "$dir"
