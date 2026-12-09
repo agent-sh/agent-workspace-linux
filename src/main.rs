@@ -93,6 +93,9 @@ async fn main() -> Result<()> {
     if args.first().map(String::as_str) == Some("__cosmic-control") {
         return session::cosmic::helper(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some(session::cosmic::PORTAL_CHILD_COMMAND) {
+        return session::cosmic::portal_child(&args[1..]);
+    }
     if args.first().map(String::as_str) == Some("__cosmic-session-guard") {
         return session::cosmic::session_guard(std::path::Path::new(
             args.get(1).context("missing COSMIC guard path")?,

@@ -1717,12 +1717,16 @@ fn cleanup_stale_workspace_processes(
         "X server",
         &mut actions,
     );
+    if manifest.session.backend == SessionBackend::Cosmic {
+        crate::session::cosmic::cleanup_stale_portal(&manifest.runtime_dir, dry_run, &mut actions);
+    }
     manifest.session.cleanup_stale_processes(
         window_manager_pid,
         x_server_pid,
         dry_run,
         &mut actions,
     );
+
     let daemon_pid = recorded_process(
         manifest.daemon_pid,
         recorded,

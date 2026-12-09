@@ -32,6 +32,10 @@ pub(crate) fn blockers() -> Vec<String> {
 const VIRTUAL_OUTPUTS_ENV: &str = "COSMIC_WINIT_VIRTUAL_OUTPUTS";
 /// Overrides where `scripts/cosmic_extras.sh` installed its builds.
 const EXTRAS_PREFIX_ENV: &str = "AGENT_WORKSPACE_COSMIC_PREFIX";
+/// The portal services a session started, for stale cleanup after a crash.
+const PORTAL_CHILDREN_FILE: &str = "portal-children.json";
+/// Runs a portal service inside its sandbox; see [`portal_child`].
+pub(crate) const PORTAL_CHILD_COMMAND: &str = "__cosmic-portal-child";
 
 /// The user prefix holding what a distribution may not ship: a cosmic-comp
 /// with offscreen winit outputs and xdg-desktop-portal-cosmic. The user
@@ -847,6 +851,7 @@ impl CosmicSession {
         ] {
             let _ = fs::remove_file(runtime.join(stale));
         }
+        let mut recorded = Vec::new();
         let services: [(&str, &Path, Option<&str>); 5] = [
             ("pipewire", &parts.pipewire, None),
             ("wireplumber", &parts.wireplumber, None),
@@ -873,10 +878,16 @@ impl CosmicSession {
             let mut command = if name == "frontend" {
                 Command::new(program)
             } else {
+                // bwrap's --die-with-parent does not reach the service: it
+                // survived a killed daemon. The service arms its own
+                // parent-death signal through `portal_child` instead.
                 let mut command = Command::new(executable("bwrap")?);
                 command
                     .args(["--bind", "/", "/", "--dev", "/dev", "--proc", "/proc"])
                     .args(["--die-with-parent", "--"])
+                    .arg(crate::workspace::daemon_executable_path()?)
+                    .arg(PORTAL_CHILD_COMMAND)
+                    .arg(std::process::id().to_string())
                     .arg(program);
                 command
             };
@@ -899,6 +910,16 @@ impl CosmicSession {
                     .with_context(|| format!("start portal {name}"))?,
             );
             let pid = self.portal.last().unwrap().id();
+            // Recorded before the service is ready: a daemon killed from here
+            // on leaves a record for `workspace cleanup`.
+            recorded.push(PortalChild {
+                name: name.to_owned(),
+                pid,
+            });
+            fs::write(
+                runtime.join(PORTAL_CHILDREN_FILE),
+                serde_json::to_vec(&recorded)?,
+            )?;
             wait_for(
                 Duration::from_secs(15),
                 || {
@@ -946,6 +967,7 @@ impl CosmicSession {
             let _ = child.kill();
             let _ = child.wait();
         }
+        let _ = fs::remove_file(self.runtime.join(PORTAL_CHILDREN_FILE));
         self.lifetime.take();
         let socket = wayland_socket(&self.runtime).ok();
         if let Some(pid) = self
@@ -1060,6 +1082,126 @@ fn check_outputs(requested: &[(u32, u32, f64)], outputs: &[WorkspaceOutput]) -> 
         }
     }
     Ok(())
+}
+
+/// One portal service: the leader of its own process group.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct PortalChild {
+    name: String,
+    pid: u32,
+}
+
+/// Runs as the sandboxed command of a portal service: `DAEMON_PID PROGRAM`.
+/// Arms a parent-death signal after the sandbox has set up its namespaces,
+/// then becomes the service. The parent is the sandbox supervisor, which the
+/// kernel kills with the daemon, so a killed daemon takes the service along.
+pub(crate) fn portal_child(args: &[String]) -> Result<()> {
+    let daemon: i32 = args
+        .first()
+        .context("workspace daemon pid missing")?
+        .parse()
+        .context("invalid workspace daemon pid")?;
+    let program = args.get(1).context("portal service program missing")?;
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("arm portal service parent-death");
+    }
+    // The daemon may have died before the signal was armed.
+    if daemon <= 1 || unsafe { libc::kill(daemon, 0) } != 0 {
+        bail!("workspace daemon {daemon} is gone");
+    }
+    let error = Command::new(program).args(&args[2..]).exec();
+    Err(error).with_context(|| format!("exec portal service {program}"))
+}
+
+/// Processes in process group `group` that run in this workspace: their
+/// environment names its runtime directory, which nothing else uses.
+fn portal_group_members(group: u32, runtime: &Path) -> Vec<u32> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut wanted = b"XDG_RUNTIME_DIR=".to_vec();
+    wanted.extend_from_slice(runtime.as_os_str().as_bytes());
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            let in_group = fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    // Fields after the parenthesised comm: state, ppid, pgrp.
+                    let rest = stat.rsplit_once(") ")?.1.to_owned();
+                    let mut fields = rest.split_whitespace();
+                    let state = fields.next()?;
+                    let pgrp = fields.nth(1)?.parse::<u32>().ok()?;
+                    Some(pgrp == group && state != "Z" && state != "X")
+                })
+                .unwrap_or(false);
+            in_group
+                && fs::read(format!("/proc/{pid}/environ")).is_ok_and(|environment| {
+                    environment
+                        .split(|byte| *byte == 0)
+                        .any(|variable| variable == wanted.as_slice())
+                })
+        })
+        .collect()
+}
+
+/// Stop the portal services a crashed daemon left behind. A service whose
+/// sandbox supervisor is already gone is still in the recorded process group.
+pub(crate) fn cleanup_stale_portal(runtime: &Path, dry_run: bool, actions: &mut Vec<String>) {
+    let Ok(record) = fs::read(runtime.join(PORTAL_CHILDREN_FILE)) else {
+        return;
+    };
+    let Ok(children) = serde_json::from_slice::<Vec<PortalChild>>(&record) else {
+        actions.push("skipped COSMIC portal services: their record is unreadable".to_owned());
+        return;
+    };
+    let alive = |pid: u32| {
+        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, rest)| !rest.starts_with('Z') && !rest.starts_with('X'))
+        })
+    };
+    for child in children.iter().rev() {
+        if child.pid <= 1 || child.pid > i32::MAX as u32 {
+            continue;
+        }
+        let members = portal_group_members(child.pid, runtime);
+        if members.is_empty() {
+            continue;
+        }
+        let label = format!(
+            "COSMIC portal {} pid {}",
+            child.name,
+            members
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if dry_run {
+            actions.push(format!("would terminate {label}"));
+            continue;
+        }
+        for signal in [libc::SIGTERM, libc::SIGKILL] {
+            for pid in members.iter().filter(|pid| alive(**pid)) {
+                unsafe {
+                    libc::kill(*pid as i32, signal);
+                }
+            }
+            let _ = wait_for(
+                Duration::from_secs(2),
+                || Ok(!members.iter().any(|pid| alive(*pid))),
+                "COSMIC portal stop",
+            );
+        }
+        if members.iter().any(|pid| alive(*pid)) {
+            actions.push(format!("failed to terminate {label}"));
+        } else {
+            actions.push(format!("terminated {label}"));
+        }
+    }
 }
 
 /// The outputs the compositor has now and the size of the workspace they
@@ -1198,6 +1340,87 @@ mod tests {
         assert!(check_outputs(&requested, &wrong_size).is_err());
         let wrong_scale = [created[0].clone(), output("WINIT-1", 1280, 1920, 1.0)];
         assert!(check_outputs(&requested, &wrong_scale).is_err());
+    }
+
+    // PR 237 review: a killed daemon left the private PipeWire and
+    // WirePlumber running, and stale cleanup did not know them.
+    #[test]
+    fn stale_cleanup_stops_recorded_portal_services_of_this_workspace_only() {
+        use std::os::unix::process::CommandExt;
+        let runtime = scratch("portal-stale");
+        let other = scratch("portal-other");
+        let service = |runtime: &Path, script: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", script])
+                .env("XDG_RUNTIME_DIR", runtime)
+                .process_group(0)
+                .spawn()
+                .unwrap()
+        };
+        // A sandbox supervisor that dies and leaves its service in the group.
+        let mut orphaned = service(
+            &runtime,
+            "sleep 60 & echo $! > \"$XDG_RUNTIME_DIR/service\"; exec sleep 60",
+        );
+        let mut plain = service(&runtime, "exec sleep 60");
+        // Same group id recorded, but another workspace's process.
+        let mut foreign = service(&other, "exec sleep 60");
+        let orphan = loop {
+            if let Some(pid) = fs::read_to_string(runtime.join("service"))
+                .ok()
+                .and_then(|pid| pid.trim().parse::<u32>().ok())
+            {
+                break pid;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        orphaned.kill().unwrap();
+        orphaned.wait().unwrap();
+        let alive = |pid: u32| unsafe { libc::kill(pid as i32, 0) == 0 };
+        assert!(alive(orphan));
+        let record = serde_json::json!([
+            {"name": "pipewire", "pid": orphaned.id()},
+            {"name": "wireplumber", "pid": plain.id()},
+            {"name": "backend", "pid": foreign.id()},
+        ]);
+        fs::write(
+            runtime.join(super::PORTAL_CHILDREN_FILE),
+            record.to_string(),
+        )
+        .unwrap();
+
+        let mut actions = Vec::new();
+        super::cleanup_stale_portal(&runtime, true, &mut actions);
+        assert_eq!(actions.len(), 2, "{actions:?}");
+        assert!(actions.iter().all(|a| a.starts_with("would terminate")));
+        assert!(alive(orphan));
+
+        actions.clear();
+        super::cleanup_stale_portal(&runtime, false, &mut actions);
+        assert_eq!(
+            actions,
+            [
+                format!("terminated COSMIC portal wireplumber pid {}", plain.id()),
+                format!("terminated COSMIC portal pipewire pid {orphan}"),
+            ]
+        );
+        plain.wait().unwrap();
+        // The orphan is not this test's child: it is gone or awaits its reaper.
+        let orphan_state = fs::read_to_string(format!("/proc/{orphan}/stat")).unwrap_or_default();
+        assert!(
+            orphan_state.is_empty() || orphan_state.contains(") Z "),
+            "{orphan_state}"
+        );
+        // The other workspace's process was not touched.
+        assert!(foreign.try_wait().unwrap().is_none());
+        foreign.kill().unwrap();
+        foreign.wait().unwrap();
+        // Without a record there is nothing to do.
+        actions.clear();
+        super::cleanup_stale_portal(&other, false, &mut actions);
+        assert!(actions.is_empty());
+        fs::remove_dir_all(&runtime).unwrap();
+        fs::remove_dir_all(&other).unwrap();
     }
 
     #[test]
