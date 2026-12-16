@@ -1927,12 +1927,16 @@ impl AgentWorkspaceViewer {
         );
     }
 
-    fn persist_x11_bounds_preference(&mut self, bounds: X11Bounds) {
+    /// `bounds` comes from the X server, so it is in native pixels. Preferences
+    /// hold logical pixels, and the window is created by multiplying them by the
+    /// same scale factor, so dividing here keeps load and save inverse.
+    fn persist_x11_bounds_preference(&mut self, bounds: X11Bounds, scale_factor: f32) {
+        let scale_factor = safe_scale_factor(scale_factor);
         self.persist_bounds_preference(
-            bounds.x as f32,
-            bounds.y as f32,
-            bounds.width as f32,
-            bounds.height as f32,
+            bounds.x as f32 / scale_factor,
+            bounds.y as f32 / scale_factor,
+            bounds.width as f32 / scale_factor,
+            bounds.height as f32 / scale_factor,
         );
     }
 
@@ -1962,7 +1966,7 @@ impl AgentWorkspaceViewer {
             start_size: window.bounds().size,
         });
         if let Some(x11) = x11 {
-            self.spawn_x11_interaction(DragKind::Move, x11, cx);
+            self.spawn_x11_interaction(DragKind::Move, x11, window.scale_factor(), cx);
         } else {
             window.start_window_move();
         }
@@ -1986,7 +1990,7 @@ impl AgentWorkspaceViewer {
             // X11 popups: drive the resize ourselves through the configure path
             // in spawn_x11_interaction (the compositor move/resize hint is not
             // wired for popups here).
-            self.spawn_x11_interaction(DragKind::Resize(edge), x11, cx);
+            self.spawn_x11_interaction(DragKind::Resize(edge), x11, window.scale_factor(), cx);
         } else {
             // Wayland layer-shell / normal windows: ask the compositor to take
             // over the interactive resize from the matching edge.
@@ -1999,13 +2003,14 @@ impl AgentWorkspaceViewer {
         &mut self,
         kind: DragKind,
         x11: X11DragSession,
+        scale_factor: f32,
         cx: &mut Context<Self>,
     ) {
         let executor = cx.background_executor().clone();
         self._interaction_task = Some(cx.spawn(async move |this, cx| {
             let mut release_ticks = 0;
             loop {
-                match x11.apply(kind) {
+                match x11.apply(kind, scale_factor) {
                     Ok(true) => release_ticks = 0,
                     Ok(false) => {
                         release_ticks += 1;
@@ -2020,7 +2025,7 @@ impl AgentWorkspaceViewer {
             let final_bounds = x11.current_bounds().ok();
             let _ = this.update(cx, |viewer, cx| {
                 if let Some(bounds) = final_bounds {
-                    viewer.persist_x11_bounds_preference(bounds);
+                    viewer.persist_x11_bounds_preference(bounds, scale_factor);
                 }
                 viewer.interaction_drag = None;
                 cx.notify();
@@ -3820,7 +3825,7 @@ fn maybe_spawn_x11_replacement(options: &ViewerOptions) -> Result<bool> {
 }
 
 fn normal_window_options(cx: &App) -> WindowOptions {
-    let preferences = load_viewer_preferences();
+    let preferences = load_sanitized_preferences(cx);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(overlay_bounds(cx, &preferences))),
         titlebar: None,
@@ -3840,7 +3845,7 @@ fn normal_window_options(cx: &App) -> WindowOptions {
 }
 
 fn x11_window_options(cx: &App) -> WindowOptions {
-    let preferences = load_viewer_preferences();
+    let preferences = load_sanitized_preferences(cx);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(overlay_bounds(cx, &preferences))),
         titlebar: None,
@@ -3858,6 +3863,26 @@ fn x11_window_options(cx: &App) -> WindowOptions {
         window_background: WindowBackgroundAppearance::Blurred,
         ..Default::default()
     }
+}
+
+/// Resolves the saved preferences against the display the viewer will open on,
+/// rewriting the file when the saved values had to be repaired. Without this a
+/// corrupt size reopens the popup as a full-screen overlay that swallows clicks
+/// meant for other X11 clients.
+fn load_sanitized_preferences(cx: &App) -> ViewerPreferences {
+    let preferences = load_viewer_preferences();
+    let Some(visible) = primary_visible_bounds(cx) else {
+        return preferences;
+    };
+    let (preferences, changed) = sanitize_preferences_for_display(preferences, visible);
+    if changed {
+        let _ = save_viewer_preferences(&preferences);
+    }
+    preferences
+}
+
+fn primary_visible_bounds(cx: &App) -> Option<Bounds<Pixels>> {
+    cx.primary_display().map(|display| display.visible_bounds())
 }
 
 fn overlay_size_bounds(preferences: &ViewerPreferences) -> Bounds<Pixels> {
@@ -3933,6 +3958,58 @@ fn clamp_overlay_origin_to_bounds(
 fn overlay_size(preferences: &ViewerPreferences) -> Size<Pixels> {
     let preferences = normalize_viewer_preferences(preferences.clone());
     size(px(preferences.width), px(preferences.height))
+}
+
+fn safe_scale_factor(scale_factor: f32) -> f32 {
+    if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    }
+}
+
+/// A saved size far beyond the display cannot be a real window: it is a leftover
+/// from a corrupt preference file. Such sizes are replaced by the default size
+/// instead of being clamped, so the window does not reopen as a full-screen
+/// overlay that swallows input meant for other applications.
+const CORRUPTED_SIZE_RATIO: f32 = 1.5;
+
+fn sanitize_preferences_for_display(
+    mut preferences: ViewerPreferences,
+    visible: Bounds<Pixels>,
+) -> (ViewerPreferences, bool) {
+    let max_width = visible.size.width.as_f32().max(OVERLAY_MIN_WIDTH);
+    let max_height = visible.size.height.as_f32().max(OVERLAY_MIN_HEIGHT);
+    let corrupted = !preferences.width.is_finite()
+        || !preferences.height.is_finite()
+        || preferences.width > max_width * CORRUPTED_SIZE_RATIO
+        || preferences.height > max_height * CORRUPTED_SIZE_RATIO;
+    if corrupted {
+        preferences.width = OVERLAY_WIDTH.min(max_width);
+        preferences.height = OVERLAY_HEIGHT.min(max_height);
+        preferences.x = Some(visible.origin.x.as_f32() + (max_width - preferences.width) * 0.5);
+        preferences.y = Some(visible.origin.y.as_f32() + (max_height - preferences.height) * 0.5);
+        return (preferences, true);
+    }
+
+    let original = preferences.clone();
+    preferences.width = preferences.width.clamp(OVERLAY_MIN_WIDTH, max_width);
+    preferences.height = preferences.height.clamp(OVERLAY_MIN_HEIGHT, max_height);
+    if let Some(x) = preferences.x {
+        let left = visible.origin.x.as_f32();
+        let max_x = (left + max_width - preferences.width).max(left);
+        preferences.x = Some(x.clamp(left, max_x));
+    }
+    if let Some(y) = preferences.y {
+        let top = visible.origin.y.as_f32();
+        let max_y = (top + max_height - preferences.height).max(top);
+        preferences.y = Some(y.clamp(top, max_y));
+    }
+    let changed = preferences.width != original.width
+        || preferences.height != original.height
+        || preferences.x != original.x
+        || preferences.y != original.y;
+    (preferences, changed)
 }
 
 fn normalize_viewer_preferences(mut preferences: ViewerPreferences) -> ViewerPreferences {
@@ -4760,7 +4837,7 @@ fn request_x11_wm_state(
 }
 
 impl X11DragSession {
-    fn apply(&self, kind: DragKind) -> Result<bool> {
+    fn apply(&self, kind: DragKind, scale_factor: f32) -> Result<bool> {
         let (pointer, button_down) = self.pointer()?;
 
         let delta_x = pointer.x - self.start_pointer.x;
@@ -4776,8 +4853,9 @@ impl X11DragSession {
                 // the opposite corner stays pinned. Sizes clamp to the overlay
                 // minimums; a clamped left/top edge stops moving the origin.
                 let axes = resize_edge_axes(edge);
-                let min_w = OVERLAY_MIN_WIDTH as i32;
-                let min_h = OVERLAY_MIN_HEIGHT as i32;
+                let scale_factor = safe_scale_factor(scale_factor);
+                let min_w = (OVERLAY_MIN_WIDTH * scale_factor).round() as i32;
+                let min_h = (OVERLAY_MIN_HEIGHT * scale_factor).round() as i32;
                 let start_w = self.start_bounds.width as i32;
                 let start_h = self.start_bounds.height as i32;
 
@@ -6180,6 +6258,102 @@ mod tests {
         assert_eq!(loaded.footer_mode, FooterMode::Isolation);
         assert_eq!(loaded.x, None);
         assert_eq!(loaded.y, Some(12.0));
+    }
+
+    #[test]
+    fn x11_bounds_persist_as_logical_pixels() {
+        let scale_factor = 2.0;
+        let bounds = X11Bounds {
+            x: 202,
+            y: 200,
+            width: 800,
+            height: 600,
+        };
+
+        assert_eq!(bounds.x as f32 / scale_factor, 101.0);
+        assert_eq!(bounds.y as f32 / scale_factor, 100.0);
+        assert_eq!(bounds.width as f32 / scale_factor, 400.0);
+        assert_eq!(bounds.height as f32 / scale_factor, 300.0);
+        assert_eq!(safe_scale_factor(f32::NAN), 1.0);
+        assert_eq!(safe_scale_factor(0.0), 1.0);
+        assert_eq!(safe_scale_factor(-2.0), 1.0);
+        assert_eq!(safe_scale_factor(2.0), 2.0);
+    }
+
+    #[test]
+    fn corrupted_preferences_reset_to_default_and_center() {
+        let visible = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1440.0), px(900.0)),
+        };
+        let (repaired, changed) = sanitize_preferences_for_display(
+            ViewerPreferences {
+                theme: ViewerTheme::System,
+                width: 32768.0,
+                height: 36864.0,
+                screen_stream: true,
+                footer_mode: FooterMode::Activity,
+                x: Some(2.0),
+                y: Some(0.0),
+            },
+            visible,
+        );
+
+        assert!(changed);
+        assert_eq!(repaired.width, OVERLAY_WIDTH);
+        assert_eq!(repaired.height, OVERLAY_HEIGHT);
+        assert_eq!(repaired.x, Some((1440.0 - OVERLAY_WIDTH) * 0.5));
+        assert_eq!(repaired.y, Some((900.0 - OVERLAY_HEIGHT) * 0.5));
+    }
+
+    #[test]
+    fn oversized_but_plausible_preferences_clamp_to_display() {
+        let visible = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1440.0), px(900.0)),
+        };
+        let (repaired, changed) = sanitize_preferences_for_display(
+            ViewerPreferences {
+                theme: ViewerTheme::System,
+                width: 1600.0,
+                height: 1000.0,
+                screen_stream: true,
+                footer_mode: FooterMode::Activity,
+                x: Some(300.0),
+                y: Some(200.0),
+            },
+            visible,
+        );
+
+        assert!(changed);
+        assert_eq!(repaired.width, 1440.0);
+        assert_eq!(repaired.height, 900.0);
+        assert_eq!(repaired.x, Some(0.0));
+        assert_eq!(repaired.y, Some(0.0));
+    }
+
+    #[test]
+    fn valid_preferences_survive_sanitizing_unchanged() {
+        let visible = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1440.0), px(900.0)),
+        };
+        let preferences = ViewerPreferences {
+            theme: ViewerTheme::System,
+            width: 420.0,
+            height: 520.0,
+            screen_stream: true,
+            footer_mode: FooterMode::Activity,
+            x: Some(100.0),
+            y: Some(60.0),
+        };
+        let (repaired, changed) = sanitize_preferences_for_display(preferences.clone(), visible);
+
+        assert!(!changed);
+        assert_eq!(repaired.width, preferences.width);
+        assert_eq!(repaired.height, preferences.height);
+        assert_eq!(repaired.x, preferences.x);
+        assert_eq!(repaired.y, preferences.y);
     }
 
     #[test]
