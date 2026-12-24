@@ -7,7 +7,7 @@ strong evidence are much easier to review than broad rewrites.
 
 You need:
 
-- **Rust toolchain** — install via [rustup](https://rustup.rs/)
+- **Rust 1.100 or newer** — install via [rustup](https://rustup.rs/)
 - **System dependencies** (Debian/Ubuntu):
 
 ```bash
