@@ -163,6 +163,9 @@ pub struct RuntimeReport {
     pub xdotool: Check,
     pub screenshot: Check,
     pub clipboard: Check,
+    /// The AT-SPI registry behind the workspace_ui_* tools. Workspaces start
+    /// without it.
+    pub accessibility: Check,
     /// The workspace's own session bus, which its apps use.
     pub dbus_daemon: Check,
 }
@@ -277,6 +280,10 @@ pub struct WorkspaceStatus {
     /// Whether the session runs its own PipeWire and xdg-desktop-portal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub portal: bool,
+    /// Why the workspace_ui_* tools cannot work in this workspace, when its
+    /// accessibility bus did not start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessibility_warning: Option<String>,
     pub runtime_dir: PathBuf,
     pub socket_path: PathBuf,
     pub xauthority_path: PathBuf,
@@ -1143,6 +1150,13 @@ pub fn doctor_report() -> DoctorReport {
         // ffmpeg-only host can take screenshots, so it must read as ready here.
         screenshot: first_available_command(&["ffmpeg", "import", "scrot"]),
         clipboard: first_available_command(&["xclip", "xsel"]),
+        accessibility: match crate::session::private::find_registry() {
+            Ok(registry) => Check {
+                ok: true,
+                detail: registry.display().to_string(),
+            },
+            Err(detail) => Check { ok: false, detail },
+        },
     };
     let viewer = ViewerRuntimeReport {
         host_display: host_display_check(),
@@ -3404,6 +3418,9 @@ pub fn run_daemon(mut options: DaemonOptions) -> Result<()> {
             outputs: session.outputs(),
             requested_outputs: options.extras.outputs.clone(),
             portal: options.extras.portal,
+            accessibility_warning: crate::session::private::accessibility_warning(
+                &options.runtime_dir,
+            ),
             runtime_dir: options.runtime_dir,
             socket_path: options.socket_path,
             xauthority_path: options.xauthority_path,
@@ -10230,6 +10247,7 @@ mod tests {
             outputs: Vec::new(),
             requested_outputs: Vec::new(),
             portal: false,
+            accessibility_warning: None,
             runtime_dir: PathBuf::from("/tmp/qa-ws"),
             socket_path: PathBuf::from("/tmp/qa-ws/control.sock"),
             xauthority_path: PathBuf::from("/tmp/qa-ws/Xauthority"),

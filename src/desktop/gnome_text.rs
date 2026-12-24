@@ -6,7 +6,6 @@ use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fs,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -407,7 +406,7 @@ pub(super) fn insert(
     pid: u32,
     text: &str,
 ) -> Result<()> {
-    let address = fs::read_to_string(status.runtime_dir.join("atspi-address"))?;
+    let address = crate::atspi::bus_address(status)?;
     let connection = Builder::address(address.trim())?
         .method_timeout(Duration::from_secs(5))
         .build()?;

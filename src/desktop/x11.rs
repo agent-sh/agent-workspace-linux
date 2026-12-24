@@ -851,6 +851,7 @@ mod tests {
             outputs: Vec::new(),
             requested_outputs: Vec::new(),
             portal: false,
+            accessibility_warning: None,
             runtime_dir: PathBuf::from("/tmp/x11-test"),
             socket_path: PathBuf::from("/tmp/x11-test/control.sock"),
             xauthority_path: PathBuf::from("/tmp/x11-test/Xauthority"),

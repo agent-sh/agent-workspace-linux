@@ -11778,6 +11778,7 @@ mod tests {
             outputs: Vec::new(),
             requested_outputs: Vec::new(),
             portal: false,
+            accessibility_warning: None,
             runtime_dir: PathBuf::from("/tmp/agent-workspace-linux/default"),
             socket_path: PathBuf::from("/tmp/agent-workspace-linux/default/control.sock"),
             xauthority_path: PathBuf::from("/tmp/agent-workspace-linux/default/Xauthority"),

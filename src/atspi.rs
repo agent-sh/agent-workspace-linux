@@ -245,6 +245,12 @@ fn value_string(map: &HashMap<String, OwnedValue>, key: &str) -> String {
 
 /// The workspace's accessibility bus address.
 pub fn bus_address(status: &WorkspaceStatus) -> Result<String> {
+    if let Some(warning) = &status.accessibility_warning {
+        bail!(
+            "workspace {} has no accessibility bus: {warning}",
+            status.id
+        );
+    }
     let path = status.runtime_dir.join("atspi-address");
     let address = fs::read_to_string(&path).with_context(|| {
         format!(

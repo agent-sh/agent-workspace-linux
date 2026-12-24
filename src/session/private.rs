@@ -1,9 +1,10 @@
 //! Owned private-session processes and buses shared by native compositors.
 use anyhow::{bail, Context, Result};
 use std::{
+    ffi::OsStr,
     fs,
     os::unix::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -193,31 +194,107 @@ impl Drop for PrivateSession {
         self.shutdown();
     }
 }
+
+/// The full path of the AT-SPI registry's D-Bus service file, for systems that
+/// keep it outside the searched data directories.
+pub(crate) const REGISTRY_ENV: &str = "AGENT_WORKSPACE_ATSPI_REGISTRY";
+const REGISTRY_SERVICE: &str = "dbus-1/accessibility-services/org.a11y.atspi.Registry.service";
+/// Why a workspace has no accessibility bus, beside where `atspi-address`
+/// would be.
+const ACCESSIBILITY_WARNING_FILE: &str = "atspi-unavailable";
+
+/// The registry's service file on this machine, or what was looked for and how
+/// to name it. The file's own `Exec` line locates at-spi2-registryd.
+pub(crate) fn find_registry() -> std::result::Result<PathBuf, String> {
+    locate_registry(
+        std::env::var_os(REGISTRY_ENV).as_deref(),
+        std::env::var_os("XDG_DATA_DIRS").as_deref(),
+        Path::is_file,
+    )
+}
+
+fn locate_registry(
+    named: Option<&OsStr>,
+    data_dirs: Option<&OsStr>,
+    is_file: impl Fn(&Path) -> bool,
+) -> std::result::Result<PathBuf, String> {
+    if let Some(named) = named.filter(|value| !value.is_empty()) {
+        // A named file that is wrong is reported, never replaced by another.
+        let path = PathBuf::from(named);
+        if path.is_absolute() && is_file(&path) {
+            return Ok(path);
+        }
+        return Err(format!(
+            "accessibility (the workspace_ui_* tools) is unavailable: {REGISTRY_ENV} is {}, which is not the absolute path of a file. Set it to the full path of at-spi2-core's org.a11y.atspi.Registry.service, or unset it to search the system data directories, then restart the workspace.",
+            path.display()
+        ));
+    }
+    // /usr/share stays first, so another package manager's entry in
+    // XDG_DATA_DIRS does not replace the distribution's registry.
+    let mut candidates = vec![Path::new("/usr/share").join(REGISTRY_SERVICE)];
+    let data_dirs = data_dirs
+        .filter(|value| !value.is_empty())
+        .unwrap_or(OsStr::new("/usr/local/share"));
+    for dir in std::env::split_paths(data_dirs).filter(|dir| dir.is_absolute()) {
+        let candidate = dir.join(REGISTRY_SERVICE);
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    if let Some(found) = candidates.iter().find(|path| is_file(path)) {
+        return Ok(found.clone());
+    }
+    let looked_for = candidates
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "accessibility (the workspace_ui_* tools) is unavailable: no AT-SPI registry found. Looked for {looked_for}. Install at-spi2-core, or set {REGISTRY_ENV} to the full path of its org.a11y.atspi.Registry.service, then restart the workspace."
+    ))
+}
+
+/// Say in the daemon log and in the workspace status that this workspace runs
+/// without accessibility.
+pub(crate) fn warn_no_accessibility(runtime: &Path, reason: &str) -> Result<()> {
+    eprintln!("agent workspace: {reason}");
+    let path = runtime.join(ACCESSIBILITY_WARNING_FILE);
+    fs::write(&path, reason).with_context(|| format!("write {}", path.display()))
+}
+
+pub(crate) fn accessibility_warning(runtime: &Path) -> Option<String> {
+    fs::read_to_string(runtime.join(ACCESSIBILITY_WARNING_FILE)).ok()
+}
+
 /// The workspace's own AT-SPI bus, announced as org.a11y.Bus on the workspace
 /// session bus and published in `atspi-address` for app launches. Returns
-/// None when at-spi2-core is not installed; apps then run without
-/// accessibility. The returned connection serves org.a11y.Bus for as long as
-/// it is kept.
+/// None, after a warning, when no AT-SPI registry is found; apps then run
+/// without accessibility. The returned connection serves org.a11y.Bus for as
+/// long as it is kept.
 pub(crate) fn start_accessibility(
     runtime: &Path,
     configure: &impl Fn(&mut Command),
 ) -> Result<Option<(Child, zbus::blocking::Connection)>> {
     let address_file = runtime.join("atspi-address");
-    if address_file.exists() {
-        fs::remove_file(&address_file)?;
+    for stale in [&address_file, &runtime.join(ACCESSIBILITY_WARNING_FILE)] {
+        if stale.exists() {
+            fs::remove_file(stale)?;
+        }
     }
-    let registry =
-        Path::new("/usr/share/dbus-1/accessibility-services/org.a11y.atspi.Registry.service");
-    if !registry.is_file() {
-        return Ok(None);
-    }
+    let registry = match find_registry() {
+        Ok(registry) => registry,
+        Err(reason) => {
+            warn_no_accessibility(runtime, &reason)?;
+            return Ok(None);
+        }
+    };
     fs::create_dir_all(runtime.join("at-spi"))?;
     let address = socket_address(&runtime.join("at-spi/bus"));
     let mut bus = start_private_bus(
         runtime,
         "accessibility",
         &address,
-        &[registry],
+        &[&registry],
         "",
         configure,
     )?;
@@ -428,4 +505,75 @@ pub(crate) fn wait_for(
         thread::sleep(Duration::from_millis(50));
     }
     bail!("timed out waiting for {name}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USR_SHARE: &str =
+        "/usr/share/dbus-1/accessibility-services/org.a11y.atspi.Registry.service";
+    const NIX_SYSTEM: &str = "/run/current-system/sw/share/dbus-1/accessibility-services/org.a11y.atspi.Registry.service";
+    const NIX_DIRS: &str = "relative:/home/me/.nix-profile/share:/run/current-system/sw/share";
+
+    fn locate(
+        named: Option<&str>,
+        data_dirs: Option<&str>,
+        installed: &[&str],
+    ) -> std::result::Result<PathBuf, String> {
+        locate_registry(named.map(OsStr::new), data_dirs.map(OsStr::new), |path| {
+            installed.iter().any(|file| path == Path::new(file))
+        })
+    }
+
+    #[test]
+    fn registry_in_usr_share_is_used_whatever_the_data_dirs_say() {
+        for data_dirs in [None, Some(""), Some(NIX_DIRS), Some("/usr/share")] {
+            assert_eq!(
+                locate(None, data_dirs, &[NIX_SYSTEM, USR_SHARE]),
+                Ok(PathBuf::from(USR_SHARE))
+            );
+        }
+    }
+
+    #[test]
+    fn registry_outside_usr_share_is_found_through_the_data_dirs() {
+        assert_eq!(
+            locate(None, Some(NIX_DIRS), &[NIX_SYSTEM]),
+            Ok(PathBuf::from(NIX_SYSTEM))
+        );
+    }
+
+    #[test]
+    fn named_registry_wins_and_is_never_replaced() {
+        let named = "/nix/store/x-at-spi2-core/registry.service";
+        assert_eq!(
+            locate(Some(named), None, &[USR_SHARE, named]),
+            Ok(PathBuf::from(named))
+        );
+        assert_eq!(
+            locate(Some(""), None, &[USR_SHARE]),
+            Ok(PathBuf::from(USR_SHARE))
+        );
+        for wrong in [named, "registry.service"] {
+            let warning = locate(Some(wrong), None, &[USR_SHARE, "registry.service"]).unwrap_err();
+            assert!(warning.contains(wrong), "{warning}");
+            assert!(warning.contains(REGISTRY_ENV), "{warning}");
+        }
+    }
+
+    #[test]
+    fn missing_registry_names_every_path_and_the_override() {
+        let warning = locate(None, Some(NIX_DIRS), &[]).unwrap_err();
+        for expected in [
+            USR_SHARE,
+            "/home/me/.nix-profile/share/dbus-1",
+            NIX_SYSTEM,
+            "at-spi2-core",
+            REGISTRY_ENV,
+        ] {
+            assert!(warning.contains(expected), "{expected}: {warning}");
+        }
+        assert!(!warning.contains("relative"), "{warning}");
+    }
 }

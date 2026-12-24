@@ -72,7 +72,10 @@ impl X11Session {
             }
             Ok(None) => {}
             Err(error) => {
-                eprintln!("agent workspace: accessibility bus not started: {error:#}");
+                super::private::warn_no_accessibility(
+                    &options.runtime_dir,
+                    &format!("accessibility bus not started: {error:#}"),
+                )?;
             }
         }
         session.window_manager = if options.session.backend == crate::session::SessionBackend::I3 {
