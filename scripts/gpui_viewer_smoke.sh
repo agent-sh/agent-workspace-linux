@@ -26,9 +26,9 @@ cargo build --manifest-path "$ROOT_DIR/Cargo.toml" >/dev/null
 
 SMOKE_DIR="$(mktemp -d)"
 VIEWER_CONFIG_HOME="$SMOKE_DIR/config"
-VIEWER_RUNTIME_DIR="$SMOKE_DIR/runtime"
-WORKSPACE_ID="gpui-viewer-smoke-$$"
-COMPANION_WORKSPACE_ID="${WORKSPACE_ID}-stopped"
+VIEWER_RUNTIME_DIR="$SMOKE_DIR/r"
+WORKSPACE_ID="gv-$$"
+COMPANION_WORKSPACE_ID="${WORKSPACE_ID}-off"
 VIEWER_PID=""
 mkdir -m 700 -p "$VIEWER_RUNTIME_DIR"
 export XDG_RUNTIME_DIR="$VIEWER_RUNTIME_DIR"
