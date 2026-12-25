@@ -51,6 +51,8 @@ RUNTIME_DIR="$SMOKE_DIR/r"
 mkdir -p "$CONFIG_DIR"
 mkdir -m 700 -p "$RUNTIME_DIR"
 
+# Keep ids short: the runtime folder has to leave room for its sockets, and the
+# process id alone can take seven characters.
 WORKSPACE_IDS=()
 STALE_CLEANUP_IDS=()
 
@@ -254,7 +256,7 @@ jq -n '{
   startup_apps: [{name:"noop-startup", command:["/bin/true"]}]
 }' > "$OPEN_PROFILE"
 run_awl profile import --json "$OPEN_PROFILE" > /dev/null
-OPEN_ID="open-preview-smoke-$$"
+OPEN_ID="open-preview-$$"
 run_awl workspace open-profile --dry-run --profile open-preview --id "$OPEN_ID" --setup --startup-wait-window > "$SMOKE_DIR/open-noack.json"
 assert_json '.would_open == false and .approval.missing_acknowledgements[0].id == "hidden_workspace"' "$SMOKE_DIR/open-noack.json"
 run_awl workspace open-profile --dry-run --ack-hidden-workspace --profile open-preview --id "$OPEN_ID" --setup --startup-wait-window > "$SMOKE_DIR/open-ack.json"
@@ -282,7 +284,7 @@ jq -n '{
   ]
 }' > "$OPEN_REAL_PROFILE"
 run_awl profile import --json "$OPEN_REAL_PROFILE" > /dev/null
-OPEN_REAL_ID="open-real-smoke-$$"
+OPEN_REAL_ID="open-real-$$"
 WORKSPACE_IDS+=("$OPEN_REAL_ID")
 run_awl workspace open-profile --ack-hidden-workspace --profile open-real --id "$OPEN_REAL_ID" --purpose "Open profile smoke" --setup --setup-timeout-ms 10000 --setup-kill-on-timeout --startup-wait-window --startup-screenshot-window --startup-window-timeout-ms 10000 > "$SMOKE_DIR/open-real.json"
 assert_json '.ready == true and .setup_succeeded == true and .startup_launched == true and .setup.succeeded == true and .startup.launched[0].ok == true and (.startup.launched[0].screenshot.bytes > 0)' "$SMOKE_DIR/open-real.json"
@@ -301,7 +303,7 @@ run_awl workspace logs --id "$OPEN_REAL_ID" --stream stdout --tail-bytes 2000 "$
 assert_json '.ok == true and .message == "workspace app log read from saved manifest" and (.app_log.content | contains("setup-log-smoke"))' "$SMOKE_DIR/open-real-setup-log.json"
 
 echo "== run workspace =="
-RUN_ID="run-smoke-$$"
+RUN_ID="run-$$"
 WORKSPACE_IDS+=("$RUN_ID")
 run_awl workspace start --ack-hidden-workspace --id "$RUN_ID" --purpose "Integration smoke" > "$SMOKE_DIR/run-start.json"
 run_awl workspace status --id "$RUN_ID" > "$SMOKE_DIR/run-status.json"
@@ -328,16 +330,17 @@ if [[ -n "$GUI_EDITOR_BIN" ]]; then
   EDITOR_DIR="$SMOKE_DIR/editor"
   mkdir -p "$EDITOR_DIR"
   printf 'seed editor\n' > "$EDITOR_DIR/editor-note.txt"
-  EDITOR_ID="editor-smoke-$$"
+  EDITOR_ID="editor-$$"
   WORKSPACE_IDS+=("$EDITOR_ID")
   run_awl workspace start --ack-hidden-workspace --id "$EDITOR_ID" --purpose "GUI editor smoke" > "$SMOKE_DIR/editor-start.json"
   # gnome-text-editor would reopen the user's saved session and load those
-  # files beside the note; open the note alone and leave that session as is.
+  # files beside the note, and it writes drafts and session changes back even
+  # with --ignore-session. Give it a data folder of its own.
   EDITOR_ARGS=()
   if [[ "$(basename "$GUI_EDITOR_BIN")" == "gnome-text-editor" ]]; then
     EDITOR_ARGS=(--ignore-session)
   fi
-  run_awl workspace launch --id "$EDITOR_ID" --name gui-editor --env XDG_CACHE_HOME=/tmp/agent-workspace-cache --wait-window --screenshot-window --window-timeout-ms 20000 -- "$GUI_EDITOR_BIN" "${EDITOR_ARGS[@]}" "$EDITOR_DIR/editor-note.txt" > "$SMOKE_DIR/editor-launch.json"
+  run_awl workspace launch --id "$EDITOR_ID" --name gui-editor --env XDG_CACHE_HOME="$SMOKE_DIR/editor-cache" --env XDG_DATA_HOME="$SMOKE_DIR/editor-data" --wait-window --screenshot-window --window-timeout-ms 20000 -- "$GUI_EDITOR_BIN" "${EDITOR_ARGS[@]}" "$EDITOR_DIR/editor-note.txt" > "$SMOKE_DIR/editor-launch.json"
   assert_json '.ok == true and (.screenshot.bytes > 0) and ((.windows | length) > 0)' "$SMOKE_DIR/editor-launch.json"
   EDITOR_APP_ID="$(jq -r '.apps[0].id' "$SMOKE_DIR/editor-launch.json")"
   EDITOR_TEXT=$'edited-from-integration-smoke\neditor-save-ok\n'
@@ -351,14 +354,28 @@ if [[ -n "$GUI_EDITOR_BIN" ]]; then
   assert_json '.screenshot.bytes > 1000 and .screenshot.path == $path' "$SMOKE_DIR/editor-ready-screenshot.json" --arg path "$SMOKE_DIR/editor-ready.png"
   run_awl workspace focus-window --id "$EDITOR_ID" --app "$EDITOR_APP_ID" --timeout-ms 5000 > "$SMOKE_DIR/editor-focus.json"
   run_awl workspace click-window --id "$EDITOR_ID" --app "$EDITOR_APP_ID" --timeout-ms 5000 120 150 > "$SMOKE_DIR/editor-click-body.json"
-  run_awl workspace key-window --id "$EDITOR_ID" --app "$EDITOR_APP_ID" --timeout-ms 5000 ctrl+a > "$SMOKE_DIR/editor-select.json"
-  run_awl workspace paste-window --id "$EDITOR_ID" --app "$EDITOR_APP_ID" --timeout-ms 5000 "$EDITOR_TEXT" > "$SMOKE_DIR/editor-paste.json"
-  run_awl workspace key-window --id "$EDITOR_ID" --app "$EDITOR_APP_ID" --timeout-ms 5000 ctrl+s > "$SMOKE_DIR/editor-save.json"
-  for _ in {1..30}; do
-    if grep -q '^editor-save-ok$' "$EDITOR_DIR/editor-note.txt"; then
+  # The window appears before the file is loaded, and text typed until then is
+  # lost. Copying the seed text back proves the editor is ready for input.
+  editor_loaded=false
+  for _ in {1..50}; do
+    run_awl workspace key-window --id "$EDITOR_ID" --app "$EDITOR_APP_ID" --timeout-ms 5000 ctrl+a > "$SMOKE_DIR/editor-select.json"
+    run_awl workspace key-window --id "$EDITOR_ID" --app "$EDITOR_APP_ID" --timeout-ms 5000 ctrl+c > "$SMOKE_DIR/editor-copy.json"
+    if run_awl workspace clipboard-get --id "$EDITOR_ID" 2>/dev/null | jq -e '.clipboard.content // "" | startswith("seed editor")' >/dev/null; then
+      editor_loaded=true
       break
     fi
     sleep 0.2
+  done
+  [[ "$editor_loaded" == true ]] || { echo "the editor never loaded the note" >&2; exit 1; }
+  run_awl workspace paste-window --id "$EDITOR_ID" --app "$EDITOR_APP_ID" --timeout-ms 5000 "$EDITOR_TEXT" > "$SMOKE_DIR/editor-paste.json"
+  # The editor reads the clipboard on its own time, so a save can come before
+  # the text is in. Save again until the pasted text is in the file.
+  for _ in {1..30}; do
+    run_awl workspace key-window --id "$EDITOR_ID" --app "$EDITOR_APP_ID" --timeout-ms 5000 ctrl+s > "$SMOKE_DIR/editor-save.json"
+    sleep 0.2
+    if grep -q '^editor-save-ok$' "$EDITOR_DIR/editor-note.txt"; then
+      break
+    fi
   done
   grep -q '^edited-from-integration-smoke$' "$EDITOR_DIR/editor-note.txt"
   grep -q '^editor-save-ok$' "$EDITOR_DIR/editor-note.txt"
@@ -370,7 +387,7 @@ else
 fi
 
 echo "== window, screenshot, input, clipboard, and artifacts =="
-GUI_ID="gui-smoke-$$"
+GUI_ID="gui-$$"
 WORKSPACE_IDS+=("$GUI_ID")
 run_awl workspace start --ack-hidden-workspace --id "$GUI_ID" --purpose "GUI smoke" > "$SMOKE_DIR/gui-start.json"
 run_awl workspace launch --id "$GUI_ID" --name message --wait-window --screenshot-window --window-timeout-ms 10000 -- xmessage -buttons OK:0 -default OK "Agent workspace smoke" > "$SMOKE_DIR/gui-launch.json"
@@ -483,7 +500,7 @@ else
 fi
 
 echo "== crashed-daemon stale cleanup =="
-CRASH_ID="crash-cleanup-smoke-$$"
+CRASH_ID="crash-$$"
 WORKSPACE_IDS+=("$CRASH_ID")
 STALE_CLEANUP_IDS+=("$CRASH_ID")
 run_awl workspace start --ack-hidden-workspace --id "$CRASH_ID" --purpose "Crash cleanup smoke" > "$SMOKE_DIR/crash-start.json"
@@ -519,16 +536,16 @@ wait_pid_gone "sleepy app" "$CRASH_APP_PID"
 test ! -d "$RUNTIME_DIR/agent-workspace-linux/$CRASH_ID"
 
 echo "== self-stop from workspace app =="
-SELF_STOP_ID="self-stop-smoke-$$"
+SELF_STOP_ID="self-stop-$$"
 WORKSPACE_IDS+=("$SELF_STOP_ID")
 run_awl workspace start --ack-hidden-workspace --id "$SELF_STOP_ID" --purpose "Self-stop smoke" > "$SMOKE_DIR/self-stop-start.json"
-run_awl workspace launch --id "$SELF_STOP_ID" --name self-stop-client -- bash -lc '"$1" workspace stop --id "$2" >/tmp/agent-workspace-self-stop-smoke.out 2>/tmp/agent-workspace-self-stop-smoke.err; sleep 10' _ "$BIN" "$SELF_STOP_ID" > "$SMOKE_DIR/self-stop-launch.json"
+run_awl workspace launch --id "$SELF_STOP_ID" --name self-stop-client -- bash -lc '"$1" workspace stop --id "$2" >"$3/self-stop.out" 2>"$3/self-stop.err"; sleep 10' _ "$BIN" "$SELF_STOP_ID" "$SMOKE_DIR" > "$SMOKE_DIR/self-stop-launch.json"
 sleep 2
 run_awl workspace list > "$SMOKE_DIR/self-stop-list.json"
 assert_json '.workspaces[] | select(.id == $id and .running == false and .manifest.ready == false and .manifest.stopped_at_unix != null)' "$SMOKE_DIR/self-stop-list.json" --arg id "$SELF_STOP_ID"
 
 echo "== runtime folder cleanup after stop =="
-CLEAN_ID="clean-after-smoke-$$"
+CLEAN_ID="clean-after-$$"
 WORKSPACE_IDS+=("$CLEAN_ID")
 STALE_CLEANUP_IDS+=("$CLEAN_ID")
 CLEAN_DIR="$RUNTIME_DIR/agent-workspace-linux/$CLEAN_ID"

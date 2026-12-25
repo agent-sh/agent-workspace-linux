@@ -27,7 +27,8 @@ if (!commandExists("xterm") || !commandExists("tmux")) {
   process.exit(0);
 }
 
-// Leave room for the nested tmux socket when TMPDIR is an on-disk cache.
+// Leave room for the nested tmux socket when TMPDIR is an on-disk cache. Its
+// path holds the workspace id and the terminal id, so keep those short too.
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "tui-"));
 const configDir = path.join(tempDir, "config");
 const runtimeDir = path.join(tempDir, "r");
@@ -316,8 +317,8 @@ async function main() {
     await waitForProcessesStopped([live, detachedProcesses], "workspace stop");
     assert(processRunning(sentinel.server) && processRunning(sentinel.pane), "unrelated tmux session was stopped");
 
-    const staleId = `${workspaceId}-stale`;
-    const stale = await startExtraTerminal(staleId, "stale");
+    const staleId = `${workspaceId}-s`;
+    const stale = await startExtraTerminal(staleId, "s");
     const staleStatus = workspaceCli("status", "--id", staleId);
     process.kill(staleStatus.daemon_pid, "SIGKILL");
     await waitForProcessesStopped([{server:staleStatus.daemon_pid,pane:staleStatus.daemon_pid}], "daemon crash");
@@ -328,12 +329,12 @@ async function main() {
     assert(cleaned.removed.some(entry => entry.id === staleId), JSON.stringify(cleaned));
     await waitForProcessesStopped([stale.processes], "stale cleanup");
 
-    const guardedId = `${workspaceId}-guarded`;
-    const guarded = await startExtraTerminal(guardedId, "guarded");
+    const guardedId = `${workspaceId}-g`;
+    const guarded = await startExtraTerminal(guardedId, "g");
     tmux(guarded.socket, ["kill-server"]);
     await waitForProcessesStopped([guarded.processes], "replace stopped fixture");
-    tmux(guarded.socket, ["new-session", "-d", "-s", "guarded", "--", "sleep", "600"]);
-    const foreign = terminalProcesses(guarded.socket, "guarded");
+    tmux(guarded.socket, ["new-session", "-d", "-s", "g", "--", "sleep", "600"]);
+    const foreign = terminalProcesses(guarded.socket, "g");
     const refused = await callTool("workspace_stop", {id:guardedId}, 15000, true);
     assert(refused.ok === false, "stop accepted a terminal from a different workspace session");
     const guardedStatus = workspaceCli("status", "--id", guardedId);
@@ -348,16 +349,16 @@ async function main() {
     workspaceCli("cleanup", "--id", guardedId);
     assert(processRunning(sentinel.server) && processRunning(sentinel.pane), "stale cleanup stopped unrelated tmux");
 
-    const taggedId = `${workspaceId}-tagged`;
-    const tagged = await startExtraTerminal(taggedId, "tagged");
+    const taggedId = `${workspaceId}-t`;
+    const tagged = await startExtraTerminal(taggedId, "t");
     const taggedStatus = workspaceCli("status", "--id", taggedId);
     tmux(tagged.socket, ["kill-server"]);
     await waitForProcessesStopped([tagged.processes], "tagged fixture replacement");
     const outsideSocket = path.join(tempDir, "tagged-sentinel.sock");
     ownedSockets.add(outsideSocket);
     const taggedEnv = { ...env, AGENT_WORKSPACE_ID: taggedId, AGENT_WORKSPACE_SESSION_ID: taggedStatus.session_id };
-    tmux(outsideSocket, ["new-session", "-d", "-s", "tagged", "--", "sleep", "600"], taggedEnv);
-    const outside = terminalProcesses(outsideSocket, "tagged");
+    tmux(outsideSocket, ["new-session", "-d", "-s", "t", "--", "sleep", "600"], taggedEnv);
+    const outside = terminalProcesses(outsideSocket, "t");
     if (fs.existsSync(tagged.socket)) fs.unlinkSync(tagged.socket);
     fs.linkSync(outsideSocket, tagged.socket);
     const aliasRefused = await callTool("workspace_stop", {id:taggedId}, 15000, true);
