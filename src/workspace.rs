@@ -69,6 +69,8 @@ const DAEMON_PID_FILE: &str = "daemon.pid";
 /// folder no longer belongs to it.
 const WORKSPACE_RUN_FILE: &str = "run-session";
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
+/// dbus-daemon refuses to listen on longer paths, below the kernel's limit.
+const MAX_DBUS_SOCKET_PATH_BYTES: usize = 99;
 pub(crate) const MAX_CLIPBOARD_TEXT_BYTES: usize = 64 * 1024;
 const EVENT_LOG_FILE: &str = "events.jsonl";
 const WORKSPACE_MANIFEST_FILE: &str = "workspace.json";
@@ -3715,8 +3717,7 @@ fn workspace_start_preview(options: WorkspaceStartOptions) -> Result<WorkspaceSt
     let session_mismatch = session_mismatch || extras_mismatch.is_some();
     options.session.validate()?;
     options.extras.validate(options.session)?;
-    let socket_path = workspace_socket_path(&id);
-    let socket_path_error = validate_unix_socket_path(&socket_path)
+    let socket_path_error = validate_runtime_socket_paths(&workspace_dir(&id))
         .err()
         .map(|error| error.to_string());
     let mut runtime_blockers = options.session.blockers();
@@ -3857,15 +3858,7 @@ fn prepare_workspace_start(options: WorkspaceStartOptions) -> Result<WorkspaceSt
 
     let runtime_dir = workspace_dir(&id);
     let socket_path = runtime_dir.join("control.sock");
-    validate_unix_socket_path(&socket_path)?;
-    // Native compositors bind the Wayland display socket, the longest fixed
-    // socket name in the runtime; reject paths they cannot bind up front.
-    if !matches!(
-        options.session.backend,
-        crate::session::SessionBackend::X11 | crate::session::SessionBackend::I3
-    ) {
-        validate_unix_socket_path(&runtime_dir.join(crate::session::kwin::WAYLAND_SOCKET))?;
-    }
+    validate_runtime_socket_paths(&runtime_dir)?;
     // A timer left by an earlier run must not remove the folder while this run
     // is creating it and recording itself, so both sides take the same lock.
     let _lock = WorkspaceLock::acquire(&runtime_dir)?;
@@ -9321,10 +9314,25 @@ fn remove_stale_socket(socket_path: &Path) -> Result<()> {
 }
 
 fn validate_unix_socket_path(socket_path: &Path) -> Result<()> {
+    validate_socket_path(socket_path, "Unix", MAX_UNIX_SOCKET_PATH_BYTES)
+}
+
+/// Every backend starts the private session bus. Its limit is the tightest: a
+/// path it accepts leaves room for the control socket and the native
+/// compositors' Wayland socket too.
+fn validate_runtime_socket_paths(runtime_dir: &Path) -> Result<()> {
+    validate_socket_path(
+        &runtime_dir.join("session-bus"),
+        "D-Bus",
+        MAX_DBUS_SOCKET_PATH_BYTES,
+    )
+}
+
+fn validate_socket_path(socket_path: &Path, kind: &str, limit: usize) -> Result<()> {
     let byte_len = socket_path.as_os_str().as_bytes().len();
-    if byte_len > MAX_UNIX_SOCKET_PATH_BYTES {
+    if byte_len > limit {
         bail!(
-            "workspace socket path {} is {byte_len} bytes; Unix socket paths must be at most {MAX_UNIX_SOCKET_PATH_BYTES} bytes. Use a shorter workspace id or a shorter XDG_RUNTIME_DIR",
+            "workspace socket path {} is {byte_len} bytes; {kind} socket paths must be at most {limit} bytes. Use a shorter workspace id or a shorter XDG_RUNTIME_DIR",
             socket_path.display()
         );
     }
@@ -10393,6 +10401,19 @@ mod tests {
             .expect_err("too-long socket path should fail before daemon spawn");
 
         assert!(error.to_string().contains("Unix socket paths"));
+    }
+
+    #[test]
+    fn runtime_dir_leaves_room_for_every_workspace_socket() {
+        let longest = PathBuf::from(format!("/{}", "x".repeat(86)));
+        validate_runtime_socket_paths(&longest).expect("longest usable runtime dir");
+        for name in ["control.sock", crate::session::kwin::WAYLAND_SOCKET] {
+            validate_unix_socket_path(&longest.join(name)).expect(name);
+        }
+
+        let error = validate_runtime_socket_paths(Path::new(&format!("/{}", "x".repeat(87))))
+            .expect_err("dbus-daemon would refuse this path");
+        assert!(error.to_string().contains("D-Bus socket paths"), "{error}");
     }
 
     #[test]
