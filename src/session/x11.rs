@@ -1,4 +1,6 @@
-use crate::workspace::{cleanup_stale_process_pid, first_available_command_name, DaemonOptions};
+use crate::workspace::{
+    cleanup_stale_process_pid, daemon_executable_path, first_available_command_name, DaemonOptions,
+};
 use anyhow::{bail, Context, Result};
 use std::{
     path::Path,
@@ -83,6 +85,9 @@ impl X11Session {
         } else {
             spawn_window_manager(options)?
         };
+        if options.session.backend != crate::session::SessionBackend::I3 {
+            wait_for_window_manager(options)?;
+        }
         Ok(session)
     }
 
@@ -225,6 +230,26 @@ fn spawn_window_manager(options: &DaemonOptions) -> Result<Option<Child>> {
         .spawn()
         .with_context(|| format!("failed to start {command}"))?;
     Ok(Some(child))
+}
+
+/// Apps start as soon as the workspace is ready, and a window mapped while the
+/// window manager is still starting can be lost.
+fn wait_for_window_manager(options: &DaemonOptions) -> Result<()> {
+    let mut command = Command::new(daemon_executable_path()?);
+    configure_process_environment(&mut command, &options.display, &options.xauthority_path);
+    // Same startup budget as i3 and the other private compositors.
+    let output = command
+        .args(["__xtest", "wait-window-manager", "15000"])
+        .stdin(Stdio::null())
+        .output()
+        .context("failed to run the window manager check")?;
+    if !output.status.success() {
+        bail!(
+            "window manager is not ready: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
 }
 
 enum DisplayWait {

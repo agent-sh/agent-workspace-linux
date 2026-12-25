@@ -35,6 +35,7 @@ const BUTTON_RELEASE: u8 = 5;
 ///   primary-once PID   (text on stdin; serves PRIMARY once to PID)
 ///   content-check WINDOW_ID [VISIBLE_WORKSPACE_WINDOW_ID ...]
 ///   has-clients WINDOW_MANAGER_PID
+///   wait-window-manager TIMEOUT_MS
 pub fn run(args: &[String]) -> Result<()> {
     let (conn, screen_num) = x11rb::connect(None).context("XTEST: connect to workspace display")?;
     let root = conn.setup().roots[screen_num].root;
@@ -81,6 +82,10 @@ pub fn run(args: &[String]) -> Result<()> {
         Some("has-clients") if args.len() == 2 => {
             let manager = args[1].parse().context("invalid window manager PID")?;
             println!("{}", has_client_windows(&conn, root, manager)?);
+        }
+        Some("wait-window-manager") if args.len() == 2 => {
+            let timeout = args[1].parse().context("invalid window manager timeout")?;
+            wait_for_window_manager(&conn, root, std::time::Duration::from_millis(timeout))?;
         }
         Some("window-pid") if args.len() == 2 => {
             let window: u32 = args[1].parse().context("invalid X11 window id")?;
@@ -185,6 +190,80 @@ fn window_pid(conn: &x11rb::rust_connection::RustConnection, window: u32) -> Res
         .reply()?
         .ids;
     Ok(ids.iter().find_map(|id| id.value.first().copied()))
+}
+
+/// Wait until the window manager takes over a newly mapped window.
+///
+/// Openbox claims the display before it handles events, and drops the map
+/// requests that arrive in between: such a window stays unmapped for good. No
+/// root property marks the end of that phase, so map a throwaway window, and a
+/// new one while the last was dropped, until one gets the ICCCM WM_STATE.
+fn wait_for_window_manager(
+    conn: &x11rb::rust_connection::RustConnection,
+    root: u32,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    use std::time::{Duration, Instant};
+    use x11rb::protocol::xproto::{AtomEnum, CreateWindowAux, PropMode, WindowClass};
+    use x11rb::wrapper::ConnectionExt as _;
+    let poll = Duration::from_millis(10);
+    let wm_state = conn.intern_atom(false, b"WM_STATE")?.reply()?.atom;
+    let client_list = conn.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let window = conn.generate_id()?;
+        conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            window,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        )?;
+        conn.change_property8(
+            PropMode::REPLACE,
+            window,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            b"agent-workspace-probe\0agent-workspace-probe\0",
+        )?;
+        conn.map_window(window)?;
+        let retry_at = (Instant::now() + Duration::from_millis(500)).min(deadline);
+        let mut managed = false;
+        while !managed && Instant::now() < retry_at {
+            let state = conn
+                .get_property(false, window, wm_state, AtomEnum::ANY, 0, 1)?
+                .reply()?;
+            managed = state.type_ != 0;
+            if !managed {
+                std::thread::sleep(poll);
+            }
+        }
+        conn.destroy_window(window)?;
+        if !managed {
+            continue;
+        }
+        // Do not hand over a workspace that still lists the probe as a client.
+        while Instant::now() < deadline {
+            let clients = conn
+                .get_property(false, root, client_list, AtomEnum::WINDOW, 0, 1024)?
+                .reply()?;
+            if !clients
+                .value32()
+                .is_some_and(|mut ids| ids.any(|id| id == window))
+            {
+                break;
+            }
+            std::thread::sleep(poll);
+        }
+        return Ok(());
+    }
+    bail!("the window manager did not handle a new window within {timeout:?}")
 }
 
 fn has_client_windows(
