@@ -4000,6 +4000,8 @@ fn daemon_command(options: &DaemonOptions, detached: bool) -> Result<Command> {
     Ok(daemon)
 }
 
+/// The path to start this program from. After an update replaced the file, the
+/// kernel reports the old one as deleted; the new one has the same path.
 pub(crate) fn daemon_executable_path() -> Result<PathBuf> {
     let exe = env::current_exe().context("failed to resolve current executable")?;
     if exe.exists() {

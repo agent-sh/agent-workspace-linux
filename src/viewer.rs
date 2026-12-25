@@ -3806,7 +3806,7 @@ fn maybe_spawn_x11_replacement(options: &ViewerOptions) -> Result<bool> {
         return Ok(false);
     }
 
-    let executable = env::current_exe().context("failed to resolve current executable")?;
+    let executable = workspace::daemon_executable_path()?;
     let permissions_json = serde_json::to_string(&options.permissions)
         .context("failed to serialize viewer permissions")?;
     let args = viewer_command_args(options);
@@ -4470,7 +4470,7 @@ fn acquire_viewer_instance(
         options.input_forwarding,
         options.exit_when_workspace_gone,
     );
-    let executable = env::current_exe().context("failed to resolve current executable")?;
+    let executable = workspace::daemon_executable_path()?;
     let command = env::args().collect::<Vec<_>>();
     let pid = std::process::id();
     let entry = viewer_registry_entry(
@@ -4615,7 +4615,7 @@ pub fn open_viewer(
         exit_when_workspace_gone: true,
         background: false,
     };
-    let executable = std::env::current_exe().context("failed to resolve current executable")?;
+    let executable = workspace::daemon_executable_path()?;
     let args = viewer_command_args(&options);
     let backend = preferred_viewer_backend();
     if let Some(existing) =
