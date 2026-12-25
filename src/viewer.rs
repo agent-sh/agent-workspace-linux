@@ -3871,7 +3871,7 @@ fn x11_window_options(cx: &App) -> WindowOptions {
 /// meant for other X11 clients.
 fn load_sanitized_preferences(cx: &App) -> ViewerPreferences {
     let preferences = load_viewer_preferences();
-    let Some(visible) = primary_visible_bounds(cx) else {
+    let Some(visible) = saved_origin_visible_bounds(cx, &preferences) else {
         return preferences;
     };
     let (preferences, changed) = sanitize_preferences_for_display(preferences, visible);
@@ -3881,8 +3881,35 @@ fn load_sanitized_preferences(cx: &App) -> ViewerPreferences {
     preferences
 }
 
-fn primary_visible_bounds(cx: &App) -> Option<Bounds<Pixels>> {
-    cx.primary_display().map(|display| display.visible_bounds())
+/// Visible bounds of the display holding the saved origin, or of the primary
+/// display when the origin is unset or on no connected display.
+fn saved_origin_visible_bounds(
+    cx: &App,
+    preferences: &ViewerPreferences,
+) -> Option<Bounds<Pixels>> {
+    let displays: Vec<_> = cx
+        .displays()
+        .into_iter()
+        .map(|display| display.visible_bounds())
+        .collect();
+    let primary = cx.primary_display().map(|display| display.visible_bounds());
+    select_saved_origin_bounds(preferences, &displays, primary)
+}
+
+fn select_saved_origin_bounds(
+    preferences: &ViewerPreferences,
+    displays: &[Bounds<Pixels>],
+    primary: Option<Bounds<Pixels>>,
+) -> Option<Bounds<Pixels>> {
+    let origin = preferences.x.zip(preferences.y);
+    origin
+        .and_then(|(x, y)| {
+            displays
+                .iter()
+                .copied()
+                .find(|visible| point_is_in_bounds(x, y, *visible))
+        })
+        .or(primary)
 }
 
 fn overlay_size_bounds(preferences: &ViewerPreferences) -> Bounds<Pixels> {
@@ -3925,12 +3952,7 @@ fn preferred_overlay_origin(
         return None;
     }
 
-    let visible = cx
-        .displays()
-        .into_iter()
-        .map(|display| display.visible_bounds())
-        .find(|visible| point_is_in_bounds(x, y, *visible))
-        .or_else(|| cx.primary_display().map(|display| display.visible_bounds()))?;
+    let visible = saved_origin_visible_bounds(cx, preferences)?;
     Some(clamp_overlay_origin_to_bounds(x, y, overlay_size, visible))
 }
 
@@ -3939,7 +3961,8 @@ fn point_is_in_bounds(x: f32, y: f32, bounds: Bounds<Pixels>) -> bool {
     let top = bounds.origin.y.as_f32();
     let right = left + bounds.size.width.as_f32();
     let bottom = top + bounds.size.height.as_f32();
-    x >= left && x <= right && y >= top && y <= bottom
+    // Half-open, so an edge shared by two displays belongs to only one of them.
+    x >= left && x < right && y >= top && y < bottom
 }
 
 fn clamp_overlay_origin_to_bounds(
@@ -3995,20 +4018,9 @@ fn sanitize_preferences_for_display(
     let original = preferences.clone();
     preferences.width = preferences.width.clamp(OVERLAY_MIN_WIDTH, max_width);
     preferences.height = preferences.height.clamp(OVERLAY_MIN_HEIGHT, max_height);
-    if let Some(x) = preferences.x {
-        let left = visible.origin.x.as_f32();
-        let max_x = (left + max_width - preferences.width).max(left);
-        preferences.x = Some(x.clamp(left, max_x));
-    }
-    if let Some(y) = preferences.y {
-        let top = visible.origin.y.as_f32();
-        let max_y = (top + max_height - preferences.height).max(top);
-        preferences.y = Some(y.clamp(top, max_y));
-    }
-    let changed = preferences.width != original.width
-        || preferences.height != original.height
-        || preferences.x != original.x
-        || preferences.y != original.y;
+    // The position is left alone: preferred_overlay_origin clamps it when the
+    // window opens, and saving that would lose a display that is only unplugged.
+    let changed = preferences.width != original.width || preferences.height != original.height;
     (preferences, changed)
 }
 
@@ -6328,8 +6340,58 @@ mod tests {
         assert!(changed);
         assert_eq!(repaired.width, 1440.0);
         assert_eq!(repaired.height, 900.0);
-        assert_eq!(repaired.x, Some(0.0));
-        assert_eq!(repaired.y, Some(0.0));
+        // Only the size is repaired; opening the window clamps the position.
+        assert_eq!(repaired.x, Some(300.0));
+        assert_eq!(repaired.y, Some(200.0));
+    }
+
+    #[test]
+    fn geometry_on_a_secondary_display_survives_sanitizing() {
+        let primary = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1440.0), px(900.0)),
+        };
+        let secondary = Bounds {
+            origin: point(px(1440.0), px(0.0)),
+            size: size(px(2560.0), px(1440.0)),
+        };
+        // 1440 is the edge both displays share: it belongs to the secondary.
+        for x in [1440.0, 1600.0] {
+            let preferences = ViewerPreferences {
+                width: 1500.0,
+                height: 1000.0,
+                x: Some(x),
+                y: Some(60.0),
+                ..ViewerPreferences::default()
+            };
+            let visible =
+                select_saved_origin_bounds(&preferences, &[primary, secondary], Some(primary))
+                    .expect("a display is connected");
+            assert_eq!(visible, secondary);
+            let (repaired, changed) =
+                sanitize_preferences_for_display(preferences.clone(), visible);
+            assert!(!changed);
+            assert_eq!(repaired, preferences);
+        }
+    }
+
+    #[test]
+    fn position_on_a_disconnected_display_is_not_rewritten() {
+        let primary = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1440.0), px(900.0)),
+        };
+        let preferences = ViewerPreferences {
+            x: Some(1600.0),
+            y: Some(60.0),
+            ..ViewerPreferences::default()
+        };
+        let visible = select_saved_origin_bounds(&preferences, &[primary], Some(primary))
+            .expect("a display is connected");
+        assert_eq!(visible, primary);
+        let (repaired, changed) = sanitize_preferences_for_display(preferences.clone(), visible);
+        assert!(!changed);
+        assert_eq!(repaired, preferences);
     }
 
     #[test]
