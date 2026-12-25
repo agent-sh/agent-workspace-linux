@@ -1,6 +1,6 @@
 {
   "name": "@avifen/agent-workspace-linux",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "description": "Background Linux desktops for AI agents: the MCP server binary wrapper.",
   "license": "MIT",
   "publishConfig": {
