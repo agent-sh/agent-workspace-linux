@@ -136,6 +136,14 @@ test("missing native binary exits 1 with install guidance", async (t) => {
   const result = await runLauncher(launcher);
   assert.equal(result.code, 1);
   assert.match(result.stderr, /native binary not found/);
+  // npm 12 blocks install scripts by default: name both ways to recover.
+  assert.match(result.stderr, /node \S+postinstall\.js/);
+  assert.ok(
+    result.stderr.includes(
+      "npm install -g --allow-scripts=@avifen/agent-workspace-linux @avifen/agent-workspace-linux"
+    ),
+    result.stderr
+  );
 });
 
 test("non-executable native binary exits 1 with a start failure", async (t) => {

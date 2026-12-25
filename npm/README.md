@@ -5,8 +5,12 @@ npm distribution wrapper for the [`agent-workspace-linux`](https://github.com/ag
 ## Installation
 
 ```sh
-npm install -g @avifen/agent-workspace-linux
+npm install -g --allow-scripts=@avifen/agent-workspace-linux @avifen/agent-workspace-linux
 ```
+
+An install script downloads the binary. npm 12 blocks install scripts unless they are allowed, so
+without `--allow-scripts` the command installs but cannot start. npm 9 to 11 accept the option too.
+Use the same command to update.
 
 Versions up to 0.6.4 are on npm as `@agent-sh/agent-workspace-linux`, which stays at 0.6.4. If you
 have it installed, run `npm uninstall -g @agent-sh/agent-workspace-linux` first: both packages
@@ -18,7 +22,7 @@ then verifies the required `<asset>.sha256` sidecar before installing it.
 
 **Linux only.** `x64` (x86_64) and `arm64` (aarch64) are supported.
 
-> **Note — `--ignore-scripts`:** package managers that skip lifecycle scripts (e.g. `pnpm` with `ignore-scripts=true`, some CI setups) will not download the binary automatically. Run the postinstall manually to recover:
+> **Note — `--ignore-scripts`:** package managers that skip lifecycle scripts (e.g. npm 12 without `--allow-scripts`, `pnpm` with `ignore-scripts=true`, some CI setups) will not download the binary automatically. Run the postinstall manually to recover:
 > ```sh
 > node $(npm root -g)/@avifen/agent-workspace-linux/scripts/postinstall.js
 > ```

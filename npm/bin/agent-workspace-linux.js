@@ -27,9 +27,11 @@ const binaryPath = path.join(__dirname, "agent-workspace-linux");
 if (!fs.existsSync(binaryPath)) {
   console.error(
     "agent-workspace-linux: native binary not found at " + binaryPath + "\n" +
-    "The binary is downloaded during installation (postinstall). " +
-    "If --ignore-scripts was used, run:\n" +
-    "  node " + path.join(__dirname, "..", "scripts", "postinstall.js")
+    "The install script that downloads it did not run. npm 12 blocks install " +
+    "scripts by default, and --ignore-scripts skips them. Download it now with:\n" +
+    "  node " + path.join(__dirname, "..", "scripts", "postinstall.js") + "\n" +
+    "or reinstall with:\n" +
+    "  npm install -g --allow-scripts=@avifen/agent-workspace-linux @avifen/agent-workspace-linux"
   );
   process.exit(1);
 }

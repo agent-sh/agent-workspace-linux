@@ -67,9 +67,10 @@ git clone --branch v0.8.1 --depth 1 https://github.com/agent-sh/agent-workspace-
 # Or install just the binary with Cargo
 cargo install --locked --root "$HOME/.local" --git https://github.com/agent-sh/agent-workspace-linux --tag v0.8.1 agent-workspace-linux
 
-# Or npm: downloads the prebuilt binary and checks its sha256.
+# Or npm: an install script downloads the prebuilt binary and checks its sha256.
+# npm 12 blocks install scripts unless they are allowed; older versions accept the option too.
 # If you have the old package, remove it first: npm uninstall -g @agent-sh/agent-workspace-linux
-npm install -g @avifen/agent-workspace-linux
+npm install -g --allow-scripts=@avifen/agent-workspace-linux @avifen/agent-workspace-linux
 ```
 
 Prebuilt `x86_64` and `aarch64` binaries with `.sha256` sidecars are on [GitHub Releases](https://github.com/agent-sh/agent-workspace-linux/releases/latest). Verify with `sha256sum -c`, `chmod +x`, and put the binary on your `PATH`.
