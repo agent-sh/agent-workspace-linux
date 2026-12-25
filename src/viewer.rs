@@ -1931,12 +1931,12 @@ impl AgentWorkspaceViewer {
     /// hold logical pixels, and the window is created by multiplying them by the
     /// same scale factor, so dividing here keeps load and save inverse.
     fn persist_x11_bounds_preference(&mut self, bounds: X11Bounds, scale_factor: f32) {
-        let scale_factor = safe_scale_factor(scale_factor);
+        let logical = x11_bounds_to_logical(bounds, scale_factor);
         self.persist_bounds_preference(
-            bounds.x as f32 / scale_factor,
-            bounds.y as f32 / scale_factor,
-            bounds.width as f32 / scale_factor,
-            bounds.height as f32 / scale_factor,
+            logical.origin.x.as_f32(),
+            logical.origin.y.as_f32(),
+            logical.size.width.as_f32(),
+            logical.size.height.as_f32(),
         );
     }
 
@@ -3871,14 +3871,41 @@ fn x11_window_options(cx: &App) -> WindowOptions {
 /// meant for other X11 clients.
 fn load_sanitized_preferences(cx: &App) -> ViewerPreferences {
     let preferences = load_viewer_preferences();
-    let Some(visible) = saved_origin_visible_bounds(cx, &preferences) else {
-        return preferences;
-    };
-    let (preferences, changed) = sanitize_preferences_for_display(preferences, visible);
-    if changed {
+    let (displays, primary) = visible_display_bounds(cx);
+    let (preferences, save) = resolve_saved_preferences(preferences, &displays, primary);
+    if save {
         let _ = save_viewer_preferences(&preferences);
     }
     preferences
+}
+
+/// Returns the preferences to open the window with, and whether to save them.
+fn resolve_saved_preferences(
+    preferences: ViewerPreferences,
+    displays: &[Bounds<Pixels>],
+    primary: Option<Bounds<Pixels>>,
+) -> (ViewerPreferences, bool) {
+    let Some(visible) = select_saved_origin_bounds(&preferences, displays, primary) else {
+        return (preferences, false);
+    };
+    // With an origin on no connected display the size was measured against the
+    // wrong screen, so saving it would lose the geometry of an unplugged one.
+    let display_known = match preferences.x.zip(preferences.y) {
+        Some((x, y)) => point_is_in_bounds(x, y, visible),
+        None => true,
+    };
+    let (preferences, changed) = sanitize_preferences_for_display(preferences, visible);
+    (preferences, changed && display_known)
+}
+
+fn visible_display_bounds(cx: &App) -> (Vec<Bounds<Pixels>>, Option<Bounds<Pixels>>) {
+    let displays = cx
+        .displays()
+        .into_iter()
+        .map(|display| display.visible_bounds())
+        .collect();
+    let primary = cx.primary_display().map(|display| display.visible_bounds());
+    (displays, primary)
 }
 
 /// Visible bounds of the display holding the saved origin, or of the primary
@@ -3887,12 +3914,7 @@ fn saved_origin_visible_bounds(
     cx: &App,
     preferences: &ViewerPreferences,
 ) -> Option<Bounds<Pixels>> {
-    let displays: Vec<_> = cx
-        .displays()
-        .into_iter()
-        .map(|display| display.visible_bounds())
-        .collect();
-    let primary = cx.primary_display().map(|display| display.visible_bounds());
+    let (displays, primary) = visible_display_bounds(cx);
     select_saved_origin_bounds(preferences, &displays, primary)
 }
 
@@ -3981,6 +4003,20 @@ fn clamp_overlay_origin_to_bounds(
 fn overlay_size(preferences: &ViewerPreferences) -> Size<Pixels> {
     let preferences = normalize_viewer_preferences(preferences.clone());
     size(px(preferences.width), px(preferences.height))
+}
+
+fn x11_bounds_to_logical(bounds: X11Bounds, scale_factor: f32) -> Bounds<Pixels> {
+    let scale_factor = safe_scale_factor(scale_factor);
+    Bounds {
+        origin: point(
+            px(bounds.x as f32 / scale_factor),
+            px(bounds.y as f32 / scale_factor),
+        ),
+        size: size(
+            px(bounds.width as f32 / scale_factor),
+            px(bounds.height as f32 / scale_factor),
+        ),
+    }
 }
 
 fn safe_scale_factor(scale_factor: f32) -> f32 {
@@ -6274,7 +6310,6 @@ mod tests {
 
     #[test]
     fn x11_bounds_persist_as_logical_pixels() {
-        let scale_factor = 2.0;
         let bounds = X11Bounds {
             x: 202,
             y: 200,
@@ -6282,10 +6317,9 @@ mod tests {
             height: 600,
         };
 
-        assert_eq!(bounds.x as f32 / scale_factor, 101.0);
-        assert_eq!(bounds.y as f32 / scale_factor, 100.0);
-        assert_eq!(bounds.width as f32 / scale_factor, 400.0);
-        assert_eq!(bounds.height as f32 / scale_factor, 300.0);
+        let logical = x11_bounds_to_logical(bounds, 2.0);
+        assert_eq!(logical.origin, point(px(101.0), px(100.0)));
+        assert_eq!(logical.size, size(px(400.0), px(300.0)));
         assert_eq!(safe_scale_factor(f32::NAN), 1.0);
         assert_eq!(safe_scale_factor(0.0), 1.0);
         assert_eq!(safe_scale_factor(-2.0), 1.0);
@@ -6376,22 +6410,44 @@ mod tests {
     }
 
     #[test]
-    fn position_on_a_disconnected_display_is_not_rewritten() {
+    fn geometry_on_a_disconnected_display_is_repaired_but_not_saved() {
         let primary = Bounds {
             origin: point(px(0.0), px(0.0)),
             size: size(px(1440.0), px(900.0)),
         };
-        let preferences = ViewerPreferences {
-            x: Some(1600.0),
-            y: Some(60.0),
-            ..ViewerPreferences::default()
+        // The second size is over the corruption limit of the primary display.
+        for width in [1500.0, 2200.0] {
+            let preferences = ViewerPreferences {
+                width,
+                height: 1000.0,
+                x: Some(1600.0),
+                y: Some(60.0),
+                ..ViewerPreferences::default()
+            };
+            let (opened, save) = resolve_saved_preferences(preferences, &[primary], Some(primary));
+            assert!(opened.width <= 1440.0 && opened.height <= 900.0);
+            assert!(!save, "{width} was saved while its display was unplugged");
+        }
+    }
+
+    #[test]
+    fn repairs_are_saved_when_the_display_is_known() {
+        let primary = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1440.0), px(900.0)),
         };
-        let visible = select_saved_origin_bounds(&preferences, &[primary], Some(primary))
-            .expect("a display is connected");
-        assert_eq!(visible, primary);
-        let (repaired, changed) = sanitize_preferences_for_display(preferences.clone(), visible);
-        assert!(!changed);
-        assert_eq!(repaired, preferences);
+        for origin in [None, Some(100.0)] {
+            let preferences = ViewerPreferences {
+                width: 32768.0,
+                height: 36864.0,
+                x: origin,
+                y: origin,
+                ..ViewerPreferences::default()
+            };
+            let (opened, save) = resolve_saved_preferences(preferences, &[primary], Some(primary));
+            assert_eq!(opened.width, OVERLAY_WIDTH);
+            assert!(save);
+        }
     }
 
     #[test]
