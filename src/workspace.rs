@@ -4212,6 +4212,8 @@ fn recorded_process(
     None
 }
 
+/// Replaces the manifest in one step. Other processes poll this file, and
+/// writing it in place let them read it while it was empty.
 fn write_workspace_manifest(
     status: &WorkspaceStatus,
     stopped_at_unix: Option<u64>,
@@ -4219,8 +4221,20 @@ fn write_workspace_manifest(
     let manifest_path = status.runtime_dir.join(WORKSPACE_MANIFEST_FILE);
     let content = serde_json::to_string_pretty(&workspace_manifest(status, stopped_at_unix))
         .context("failed to serialize workspace manifest")?;
-    fs::write(&manifest_path, format!("{content}\n"))
-        .with_context(|| format!("failed to write {}", manifest_path.display()))?;
+    let temp_path = manifest_path.with_file_name(format!(
+        "{WORKSPACE_MANIFEST_FILE}.{}.tmp",
+        std::process::id()
+    ));
+    let replaced = fs::write(&temp_path, format!("{content}\n"))
+        .with_context(|| format!("failed to write {}", temp_path.display()))
+        .and_then(|()| {
+            fs::rename(&temp_path, &manifest_path)
+                .with_context(|| format!("failed to replace {}", manifest_path.display()))
+        });
+    if replaced.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    replaced?;
     Ok(manifest_path)
 }
 
@@ -10257,6 +10271,39 @@ mod tests {
             last_event_sequence: 0,
             apps: Vec::new(),
         }
+    }
+
+    #[test]
+    fn manifest_update_keeps_an_open_reader_on_a_whole_file() {
+        let dir = env::temp_dir().join(format!("awl-manifest-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create runtime dir");
+        let mut status = status_with_profile_defaults();
+        status.runtime_dir = dir.clone();
+        status.ready = true;
+        let path = write_workspace_manifest(&status, None).expect("write manifest");
+        let before = fs::read_to_string(&path).expect("read manifest");
+
+        // A reader that opened the file just before an update must still get
+        // the complete old version, never an empty or half-written one.
+        let mut reader = fs::File::open(&path).expect("open manifest");
+        status.ready = false;
+        write_workspace_manifest(&status, Some(1)).expect("update manifest");
+        let mut seen = String::new();
+        reader
+            .read_to_string(&mut seen)
+            .expect("read open manifest");
+        assert_eq!(seen, before);
+
+        let updated = read_workspace_manifest(&dir)
+            .expect("parse manifest")
+            .expect("manifest exists");
+        assert!(!updated.ready);
+        let names: Vec<_> = fs::read_dir(&dir)
+            .expect("list runtime dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(names, [WORKSPACE_MANIFEST_FILE]);
+        fs::remove_dir_all(&dir).expect("remove runtime dir");
     }
 
     #[test]
