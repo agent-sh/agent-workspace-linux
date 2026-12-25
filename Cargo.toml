@@ -1,6 +1,6 @@
 [package]
 name = "agent-workspace-linux"
-version = "0.8.1"
+version = "0.8.2"
 edition = "2021"
 # The locked gpui pins this toolchain and does not build with 1.99.
 rust-version = "1.100"
