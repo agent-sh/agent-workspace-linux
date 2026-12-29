@@ -3176,7 +3176,7 @@ impl AgentWorkspaceLinux {
 
     #[tool(
         name = "workspace_batch",
-        description = "Run several steps in one call inside an agent workspace and get one screenshot at the end, returned as an image as well as a PNG path. The fast way to work: look once, plan 3-15 steps you are sure of, run them here, look at the result. Each step is an object with \"action\" and its fields: click, double_click, right_click, move (x, y), drag (x, y, to_x, to_y), scroll (x, y, direction+amount or clicks, negative is down), key (key, modifiers \"ctrl+shift\", repeat), keys (a run of single keys), type (text), paste (text), set_text (text, into the focused field), wait (ms), wait_window and wait_window_gone (title_contains, class_contains, app, timeout_ms), focus_window, move_window (x, y), resize_window (width, height), maximize_window, close_window, launch (command, args, name, wait_window), ui_find, ui_invoke, ui_set_value (value), ui_read, ui_focus, ui_wait (name, name_contains, role, automation_id, index), screenshot, and browser steps open_browser (url), browser_navigate (url), browser_click (selector, text or viewport_x/viewport_y), browser_type (selector, text, clear, submit), browser_snapshot and browser_screenshot (full_page, max_width), which take target_id, title_contains or url_contains for the page and otherwise use the page used or opened last. Steps that target a window take \"window\": {\"title_contains\": ...} or window_id, title_contains, class_contains, app (launch name or app id) or pid on the step; keyboard and ui steps without one use the previous step's window, pointer steps use workspace coordinates. Stops at the first failing step unless stop_on_error=false, and stops before the next step when live control leaves active. Every step is logged as a step event, so a batch that worked can be saved with recipe_save from_events_since; typed, pasted and set text is logged only when recordable=true.",
+        description = "Run several steps in one call inside an agent workspace and get one screenshot at the end, returned as an image as well as a PNG path. The fast way to work: look once, plan 3-15 steps you are sure of, run them here, look at the result. Each step is an object with \"action\" and its fields: click, double_click, right_click, move (x, y), drag (x, y, to_x, to_y), scroll (x, y, direction+amount or clicks, negative is down), key (key, modifiers \"ctrl+shift\", repeat), keys (a run of single keys), type (text), paste (text), set_text (text, into the focused field), wait (ms), wait_window and wait_window_gone (title_contains, class_contains, app, timeout_ms), focus_window, move_window (x, y), resize_window (width, height), maximize_window, close_window, launch (command, args, name, wait_window), ui_find, ui_invoke, ui_set_value (value), ui_read, ui_focus, ui_wait (name, name_contains, role, automation_id, index), screenshot, and browser steps open_browser (url), browser_navigate (url), browser_click (selector, text or viewport_x/viewport_y), browser_type (selector, text, clear, submit), browser_snapshot and browser_screenshot (full_page, max_width), which take target_id, title_contains or url_contains for the page and otherwise use the page used or opened last. Steps that target a window take \"window\": {\"title_contains\": ...} or window_id, title_contains, class_contains, app (launch name or app id) or pid on the step; keyboard and ui steps without one use the previous step's window, pointer steps use workspace coordinates. With ui_changes=true the result also lists what the steps changed in the accessibility trees: elements that appeared, are gone or changed. Stops at the first failing step unless stop_on_error=false, and stops before the next step when live control leaves active. Every step is logged as a step event, so a batch that worked can be saved with recipe_save from_events_since; typed, pasted and set text is logged only when recordable=true.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
@@ -3204,6 +3204,7 @@ impl AgentWorkspaceLinux {
             &params.steps,
             params.stop_on_error.unwrap_or(true),
             params.screenshot.unwrap_or(true),
+            params.ui_changes,
             || self.enforce_agent_mutation("workspace_batch"),
         ) {
             Ok(out) => batch_result(out, params.max_width),
@@ -9587,6 +9588,12 @@ struct WorkspaceBatchParams {
     stop_on_error: Option<bool>,
     /// Take one screenshot after the last step (default true).
     screenshot: Option<bool>,
+    /// Also return ui_changes (default false): per window, the accessible
+    /// elements that appeared, are gone or changed ([before, after] of each
+    /// field) up to 0.3 s after the last step. Reads every app's tree before and
+    /// after the steps, which takes seconds when a window has hundreds of rows.
+    #[serde(default)]
+    ui_changes: bool,
     /// Scale returned images down to this width in pixels; the PNG files keep full size.
     max_width: Option<u32>,
     /// Log typed, pasted and set text in the workspace event log as given, so

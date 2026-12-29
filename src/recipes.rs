@@ -5,6 +5,7 @@
 //! same job is one call. The book uses the same JSON file format as the
 //! Windows and macOS workspaces.
 use crate::actions::{self, Ctx, Env};
+use crate::atspi::Snapshot;
 use crate::workspace::{self, WorkspaceScreenshot};
 use anyhow::{anyhow, bail, Context, Result};
 use schemars::JsonSchema;
@@ -32,6 +33,7 @@ pub fn batch(
     steps: &[Value],
     stop_on_error: bool,
     screenshot_at_end: bool,
+    ui_changes: bool,
     allowed: impl Fn() -> Result<()>,
 ) -> Result<BatchOut> {
     if steps.is_empty() {
@@ -40,9 +42,10 @@ pub fn batch(
     if steps.len() > MAX_BATCH_STEPS {
         bail!("at most {MAX_BATCH_STEPS} steps per batch");
     }
-    let events_since = workspace::status_workspace(env.id)
-        .with_context(|| format!("workspace {} is not running", env.id))?
-        .last_event_sequence;
+    let status = workspace::status_workspace(env.id)
+        .with_context(|| format!("workspace {} is not running", env.id))?;
+    let events_since = status.last_event_sequence;
+    let ui_before = ui_changes.then(|| Snapshot::take(&status));
     let mut ctx = Ctx::default();
     let mut results = Vec::new();
     let mut all_ok = true;
@@ -79,9 +82,20 @@ pub fn batch(
         "events_since": events_since,
         "text_recorded": env.recordable,
     });
-    if screenshot_at_end {
-        // Let the last input settle before the frame is taken.
+    // Let the last input settle before the result is read. GTK runs an
+    // activated button's click 250 ms later.
+    if ui_changes {
+        std::thread::sleep(Duration::from_millis(300));
+    } else if screenshot_at_end {
         std::thread::sleep(Duration::from_millis(200));
+    }
+    if let Some(before) = ui_before {
+        match before.and_then(|before| Ok(Snapshot::take(&status)?.changes_since(&before))) {
+            Ok(changes) => report["ui_changes"] = changes,
+            Err(error) => report["ui_changes_error"] = json!(format!("{error:#}")),
+        }
+    }
+    if screenshot_at_end {
         match workspace::screenshot(env.id, None) {
             Ok(response) if response.ok => {
                 if let Some(shot) = response.screenshot {
@@ -516,7 +530,7 @@ pub fn run(
     if !left.is_empty() {
         bail!("recipe {name:?} has placeholders with no value: {left:?}; pass them in params");
     }
-    let mut out = batch(env, &steps, true, true, allowed)?;
+    let mut out = batch(env, &steps, true, true, false, allowed)?;
     let now = now();
     if out.ok {
         recipe.runs += 1;

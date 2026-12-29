@@ -1,0 +1,489 @@
+//! What a batch changed on screen: every element that shows before the first
+//! step and after the last one, and the difference between the two.
+use super::{proxy, Node, Scope, Tree, ACCESSIBLE};
+use super::{CALL_TIMEOUT, DEFAULT_FIND_DEPTH, DEFAULT_FIND_NODES, WALK_BUDGET};
+use super::{STATE_EDITABLE, STATE_FOCUSABLE, STATE_SHOWING};
+use crate::workspace::WorkspaceStatus;
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Map, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
+use zbus::zvariant::OwnedObjectPath;
+
+/// Elements listed per window and kind of change; the rest are counted.
+const MAX_LISTED: usize = 100;
+/// Longer text is cut down to the part that changed.
+const MAX_LISTED_TEXT: usize = 200;
+/// How much unchanged text is kept around a changed part.
+const TEXT_CONTEXT: usize = 20;
+
+/// D-Bus name and object path, which stay the same while an element lives.
+type Key = (String, String);
+
+#[derive(Debug, Default)]
+pub struct Snapshot {
+    windows: Vec<(Key, String)>,
+    elements: Vec<Element>,
+}
+
+#[derive(Debug)]
+struct Element {
+    key: Key,
+    window: usize,
+    facts: Map<String, Value>,
+}
+
+impl Snapshot {
+    /// Read the windows of every app in the workspace. A workspace without
+    /// accessible apps gives an empty snapshot.
+    pub fn take(status: &WorkspaceStatus) -> Result<Self> {
+        let mut tree = Tree::connect(status, Scope::default())?;
+        let mut snapshot = Self::default();
+        // GTK 3 lists an open drop-down both in its window and on its own.
+        let mut seen = HashSet::new();
+        let mut visited = 0;
+        for (bus, path) in tree.apps()? {
+            let mut asked = Instant::now();
+            let windows = tree.children(&bus, path.as_str()).unwrap_or_default();
+            for window in windows {
+                let Ok(node) = tree.node(&window.0, &window.1, 0) else {
+                    continue;
+                };
+                let index = snapshot.windows.len();
+                snapshot.windows.push((window.clone(), node.name));
+                tree.roots = vec![window];
+                let mut names = HashSet::new();
+                let walked = tree.walk(DEFAULT_FIND_DEPTH, DEFAULT_FIND_NODES, |node| {
+                    if asked.elapsed() >= CALL_TIMEOUT {
+                        return false;
+                    }
+                    asked = Instant::now();
+                    let key = (node.bus.clone(), node.path.clone());
+                    if !seen.insert(key.clone()) {
+                        return true;
+                    }
+                    // GTK 4 also lists the label inside a button, which says
+                    // nothing that the button's own name doesn't.
+                    if node.role == "label" {
+                        if names.contains(&node.name)
+                            && tree.parent_name(node).as_ref() == Some(&node.name)
+                        {
+                            return true;
+                        }
+                    } else {
+                        names.insert(node.name.clone());
+                    }
+                    if let Some(facts) = tree.content(node) {
+                        snapshot.elements.push(Element {
+                            key,
+                            window: index,
+                            facts,
+                        });
+                    }
+                    true
+                });
+                // The walk itself only fails when it runs out of time.
+                visited += walked.map_err(|_| anyhow!("the windows have too many elements to compare in {} s; read workspace_ui_tree instead", WALK_BUDGET.as_secs()))?;
+                if visited >= DEFAULT_FIND_NODES {
+                    // The rest would look as if it had appeared or gone.
+                    bail!("the windows have {DEFAULT_FIND_NODES} or more elements, too many to compare; read workspace_ui_tree instead");
+                }
+            }
+            // An app that quits says so at once. One that doesn't answer is
+            // busy, and what it shows would look as if it had gone.
+            if asked.elapsed() >= CALL_TIMEOUT {
+                bail!("an app did not answer within {} s, so its changes are unknown; wait until it is done", CALL_TIMEOUT.as_secs());
+            }
+        }
+        Ok(snapshot)
+    }
+
+    /// The changes from `before` to this snapshot, one entry per window.
+    pub fn changes_since(&self, before: &Self) -> Value {
+        let old: HashMap<&Key, &Element> = before.elements.iter().map(|e| (&e.key, e)).collect();
+        let kept: HashSet<&Key> = self.elements.iter().map(|e| &e.key).collect();
+        let mut gone: Vec<&Element> = before
+            .elements
+            .iter()
+            .filter(|element| !kept.contains(&element.key))
+            .collect();
+        let mut entries = Vec::new();
+        for (index, (key, title)) in self.windows.iter().enumerate() {
+            let mut appeared = Vec::new();
+            let mut changed = Vec::new();
+            for element in self.elements.iter().filter(|e| e.window == index) {
+                match old.get(&element.key) {
+                    Some(old) => changed.extend(difference(&old.facts, &element.facts)),
+                    // Toolkits rebuild list rows; one that says the same as
+                    // before is not news.
+                    None => match gone.iter().position(|old| {
+                        before.windows[old.window].0 == *key && old.facts == element.facts
+                    }) {
+                        Some(same) => drop(gone.swap_remove(same)),
+                        None => appeared.push(shortened(&element.facts)),
+                    },
+                }
+            }
+            let old_window = before.windows.iter().position(|(old, _)| old == key);
+            let removed = gone
+                .iter()
+                .filter(|old| Some(old.window) == old_window)
+                .map(|old| {
+                    let facts = shortened(&old.facts);
+                    json!({"role": facts["role"], "name": facts["name"]})
+                })
+                .collect();
+            let mut entry = Map::new();
+            entry.insert("window".into(), json!(title));
+            if old_window.is_none() {
+                entry.insert("opened".into(), json!(true));
+            }
+            list(&mut entry, "appeared", appeared);
+            list(&mut entry, "gone", removed);
+            list(&mut entry, "changed", changed);
+            if entry.len() > 1 {
+                entries.push(Value::Object(entry));
+            }
+        }
+        for (key, title) in &before.windows {
+            if !self.windows.iter().any(|(open, _)| open == key) {
+                entries.push(json!({"window": title, "closed": true}));
+            }
+        }
+        Value::Array(entries)
+    }
+}
+
+impl Tree {
+    fn parent_name(&self, node: &Node) -> Option<String> {
+        let accessible = proxy(&self.connection, &node.bus, &node.path, ACCESSIBLE).ok()?;
+        let (bus, path): (String, OwnedObjectPath) = accessible.get_property("Parent").ok()?;
+        let parent = proxy(&self.connection, &bus, path.as_str(), ACCESSIBLE).ok()?;
+        parent.get_property("Name").ok()
+    }
+
+    /// What a user can see of an element, or None if there is nothing to see.
+    fn content(&self, node: &Node) -> Option<Map<String, Value>> {
+        let (mut text, mut value) = (None, None);
+        if node.has_state(STATE_SHOWING)
+            && (node.child_count == 0 || node.has_state(STATE_EDITABLE))
+        {
+            let interfaces = self.interfaces(node);
+            text = self.full_text(node, &interfaces);
+            if interfaces.iter().any(|name| name == "org.a11y.atspi.Value") {
+                value = proxy(
+                    &self.connection,
+                    &node.bus,
+                    &node.path,
+                    "org.a11y.atspi.Value",
+                )
+                .ok()
+                .and_then(|value| value.get_property("CurrentValue").ok());
+            }
+        }
+        visible_facts(node, text, value)
+    }
+}
+
+fn visible_facts(
+    node: &Node,
+    text: Option<String>,
+    value: Option<f64>,
+) -> Option<Map<String, Value>> {
+    // Where a scroll bar is says less than what it scrolls. GTK 4 gives it a
+    // nameless part with the same value.
+    let unnamed_part = node.role == "generic" && node.name.is_empty();
+    if !node.has_state(STATE_SHOWING) || node.role == "scroll bar" || unnamed_part {
+        return None;
+    }
+    let mut facts = node.facts();
+    // Focus moves with every click; it is not a change in content.
+    if let Some(states) = facts.get_mut("states").and_then(Value::as_array_mut) {
+        states.retain(|state| state != "focused" && state != "active");
+        if states.is_empty() {
+            facts.remove("states");
+        }
+    }
+    if let Some(text) = text {
+        if !text.is_empty() && text != node.name && node.role != "password text" {
+            facts.insert("text".into(), json!(text));
+        }
+    }
+    if let Some(value) = value {
+        facts.insert("value".into(), json!(value));
+    }
+    let has_content = !node.name.is_empty()
+        || node.has_state(STATE_FOCUSABLE)
+        || facts.contains_key("text")
+        || facts.contains_key("value");
+    has_content.then_some(facts)
+}
+
+fn list(entry: &mut Map<String, Value>, kind: &str, mut items: Vec<Value>) {
+    if items.is_empty() {
+        return;
+    }
+    if items.len() > MAX_LISTED {
+        entry.insert(format!("{kind}_omitted"), json!(items.len() - MAX_LISTED));
+        items.truncate(MAX_LISTED);
+    }
+    entry.insert(kind.into(), Value::Array(items));
+}
+
+/// The facts that differ, each as [before, after], after the role and name.
+fn difference(old: &Map<String, Value>, new: &Map<String, Value>) -> Option<Value> {
+    if old == new {
+        return None;
+    }
+    let mut out = Map::new();
+    out.insert("role".into(), new["role"].clone());
+    out.insert("name".into(), shortened(new)["name"].clone());
+    for key in new.keys().chain(old.keys()) {
+        // What it means when a fact is left out.
+        let missing = match key.as_str() {
+            "enabled" => json!(true),
+            "states" => json!([]),
+            "value" => Value::Null,
+            _ => json!(""),
+        };
+        let before = old.get(key).unwrap_or(&missing);
+        let after = new.get(key).unwrap_or(&missing);
+        if before != after {
+            let pair = match (before.as_str(), after.as_str()) {
+                (Some(before), Some(after)) => json!(changed_part(before, after)),
+                _ => json!([before, after]),
+            };
+            out.insert(key.clone(), pair);
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn shortened(facts: &Map<String, Value>) -> Value {
+    let mut out = facts.clone();
+    for value in out.values_mut() {
+        if let Some(text) = value.as_str() {
+            *value = json!(cut(text.chars(), 0, 0));
+        }
+    }
+    Value::Object(out)
+}
+
+/// Both texts, or only the part around the change when they are long.
+fn changed_part(old: &str, new: &str) -> [String; 2] {
+    let old: Vec<char> = old.chars().collect();
+    let new: Vec<char> = new.chars().collect();
+    if old.len().max(new.len()) <= MAX_LISTED_TEXT {
+        return [old.iter().collect(), new.iter().collect()];
+    }
+    let same = |pairs: &mut dyn Iterator<Item = (&char, &char)>| {
+        pairs.take_while(|(old, new)| old == new).count()
+    };
+    let start = same(&mut old.iter().zip(&new));
+    let shorter = old.len().min(new.len());
+    let end = same(&mut old.iter().rev().zip(new.iter().rev())).min(shorter - start);
+    [old, new].map(|text| {
+        cut(
+            text.iter().copied(),
+            start.saturating_sub(TEXT_CONTEXT),
+            end.saturating_sub(TEXT_CONTEXT),
+        )
+    })
+}
+
+/// The text without `start` characters in front and `end` at the end, at most
+/// MAX_LISTED_TEXT long; "…" marks what is left out.
+fn cut(text: impl Iterator<Item = char> + Clone, start: usize, end: usize) -> String {
+    let length = text.clone().count() - start - end;
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(text.skip(start).take(length.min(MAX_LISTED_TEXT)));
+    if end > 0 || length > MAX_LISTED_TEXT {
+        out.push('…');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{STATE_ENABLED, STATE_FOCUSED};
+    use super::*;
+
+    /// A snapshot of windows, each a title with the id and facts of its elements.
+    fn snapshot(windows: &[(&str, &[(&str, Value)])]) -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        for (index, (title, elements)) in windows.iter().enumerate() {
+            let window = ("bus".to_string(), title.to_string());
+            snapshot.windows.push((window, title.to_string()));
+            for (id, facts) in *elements {
+                snapshot.elements.push(Element {
+                    key: ("bus".into(), id.to_string()),
+                    window: index,
+                    facts: facts.as_object().expect("facts are an object").clone(),
+                });
+            }
+        }
+        snapshot
+    }
+
+    #[test]
+    fn visible_facts_leave_out_what_a_user_does_not_see_change() {
+        let node = |role: &str, name: &str, bits: &[u32]| {
+            let mut states = [0; 2];
+            for bit in bits {
+                states[(bit / 32) as usize] |= 1 << (bit % 32);
+            }
+            Node {
+                bus: "bus".into(),
+                path: "/1".into(),
+                name: name.into(),
+                role: role.into(),
+                description: String::new(),
+                accessible_id: None,
+                child_count: 0,
+                states,
+                depth: 1,
+            }
+        };
+        let facts = |node: Node, text: Option<&str>, value| {
+            visible_facts(&node, text.map(str::to_string), value).map(Value::Object)
+        };
+        let shown = [STATE_SHOWING, STATE_ENABLED];
+        let field = [STATE_SHOWING, STATE_ENABLED, STATE_FOCUSABLE, STATE_FOCUSED];
+
+        assert_eq!(
+            facts(node("menu item", "Quit", &[STATE_ENABLED]), None, None),
+            None
+        );
+        assert_eq!(facts(node("panel", "", &shown), None, None), None);
+        assert_eq!(facts(node("scroll bar", "", &shown), None, Some(0.5)), None);
+        assert_eq!(facts(node("generic", "", &shown), None, Some(0.5)), None);
+        assert_eq!(
+            facts(node("text", "", &field), Some("draft"), None),
+            Some(json!({"role": "text", "name": "", "states": ["focusable"], "text": "draft"}))
+        );
+        assert_eq!(
+            facts(node("password text", "", &field), Some("secret"), None),
+            Some(json!({"role": "password text", "name": "", "states": ["focusable"]}))
+        );
+        assert_eq!(
+            facts(node("label", "Total", &shown), Some("Total"), None),
+            Some(json!({"role": "label", "name": "Total"}))
+        );
+        assert_eq!(
+            facts(node("progress bar", "", &shown), None, Some(0.5)),
+            Some(json!({"role": "progress bar", "name": "", "value": 0.5}))
+        );
+    }
+
+    #[test]
+    fn changes_name_what_appeared_went_away_and_changed() {
+        let before = snapshot(&[(
+            "Editor",
+            &[
+                (
+                    "1",
+                    json!({"role": "button", "name": "Save", "enabled": false}),
+                ),
+                ("2", json!({"role": "label", "name": "0 words"})),
+                (
+                    "3",
+                    json!({"role": "label", "name": "Hint", "description": "old"}),
+                ),
+                ("4", json!({"role": "check box", "name": "Wrap"})),
+            ],
+        )]);
+        let after = snapshot(&[(
+            "Editor",
+            &[
+                ("1", json!({"role": "button", "name": "Save"})),
+                ("2", json!({"role": "label", "name": "2 words"})),
+                (
+                    "4",
+                    json!({"role": "check box", "name": "Wrap", "states": ["checked"]}),
+                ),
+                ("5", json!({"role": "slider", "name": "Zoom", "value": 1.0})),
+            ],
+        )]);
+        assert_eq!(
+            after.changes_since(&before),
+            json!([{
+                "window": "Editor",
+                "appeared": [{"role": "slider", "name": "Zoom", "value": 1.0}],
+                "gone": [{"role": "label", "name": "Hint"}],
+                "changed": [
+                    {"role": "button", "name": "Save", "enabled": [false, true]},
+                    {"role": "label", "name": ["0 words", "2 words"]},
+                    {"role": "check box", "name": "Wrap", "states": [[], ["checked"]]},
+                ],
+            }])
+        );
+        assert_eq!(before.changes_since(&before), json!([]));
+    }
+
+    #[test]
+    fn changes_name_windows_that_opened_and_closed() {
+        let ok = || json!({"role": "button", "name": "OK"});
+        let before = snapshot(&[("Main", &[("1", ok())]), ("Open file", &[("2", ok())])]);
+        let after = snapshot(&[("Main", &[("1", ok())]), ("Save changes?", &[("3", ok())])]);
+        assert_eq!(
+            after.changes_since(&before),
+            json!([
+                {"window": "Save changes?", "opened": true, "appeared": [ok()]},
+                {"window": "Open file", "closed": true},
+            ])
+        );
+    }
+
+    #[test]
+    fn rows_rebuilt_with_the_same_content_are_not_changes() {
+        let row = |name: &str| json!({"role": "label", "name": name});
+        let before = snapshot(&[("List", &[("1", row("a")), ("2", row("b"))])]);
+        let after = snapshot(&[("List", &[("3", row("a")), ("4", row("b")), ("5", row("b"))])]);
+        assert_eq!(
+            after.changes_since(&before),
+            json!([{"window": "List", "appeared": [row("b")]}])
+        );
+    }
+
+    #[test]
+    fn long_lists_are_counted_and_long_text_is_cut_to_the_change() {
+        let labels: Vec<(String, Value)> = (0..MAX_LISTED + 7)
+            .map(|index| {
+                (
+                    index.to_string(),
+                    json!({"role": "label", "name": index.to_string()}),
+                )
+            })
+            .collect();
+        let labels: Vec<(&str, Value)> = labels.iter().map(|(id, v)| (&**id, v.clone())).collect();
+        let changes = snapshot(&[("Log", &labels)]).changes_since(&snapshot(&[("Log", &[])]));
+        assert_eq!(
+            changes[0]["appeared"].as_array().map(Vec::len),
+            Some(MAX_LISTED)
+        );
+        assert_eq!(changes[0]["appeared_omitted"], 7);
+
+        let long = "x".repeat(MAX_LISTED_TEXT + 1);
+        let long = [("1", json!({"role": "label", "name": long}))];
+        let gone = snapshot(&[("Log", &[])]).changes_since(&snapshot(&[("Log", &long)]));
+        let cut = format!("{}…", "x".repeat(MAX_LISTED_TEXT));
+        assert_eq!(gone[0]["gone"], json!([{"role": "label", "name": cut}]));
+
+        let page = "é".repeat(500);
+        let [before, after] =
+            changed_part(&format!("{page}old{page}"), &format!("{page}new{page}"));
+        let context = "é".repeat(TEXT_CONTEXT);
+        assert_eq!(before, format!("…{context}old{context}…"));
+        assert_eq!(after, format!("…{context}new{context}…"));
+        // The repeated text must not be counted from both ends.
+        assert_eq!(
+            changed_part(&page, &format!("{page}é")),
+            [format!("…{context}"), format!("…{context}é")]
+        );
+    }
+}

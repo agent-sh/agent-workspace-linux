@@ -100,7 +100,9 @@ agent-workspace-linux/
 │   ├── approval.rs     # Human approval gate
 │   ├── actions.rs      # Batch/recipe step executor
 │   ├── recipes.rs      # workspace_batch and the recipe book
-│   └── atspi.rs        # AT-SPI client for workspace_ui_* tools
+│   ├── atspi.rs        # AT-SPI client for workspace_ui_* tools
+│   └── atspi/
+│       └── changes.rs  # What a batch changed in the trees (ui_changes)
 ├── scripts/            # Shell and Python smoke/QA scripts
 ├── skills/             # MCP skill definitions
 └── docs/               # Additional documentation

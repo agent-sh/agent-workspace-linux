@@ -184,6 +184,13 @@ then `workspace_ui_invoke` to press and `workspace_ui_set_value` to fill a
 field. It reads the text back and needs no coordinates. xterm and other plain X11
 apps have no tree; use clicks and keys there.
 
+With `ui_changes=true` a batch also returns what its steps changed in those
+trees: new dialogs and menus, buttons that became enabled, new label and field
+text. Add `screenshot=false` when that tells you enough for the next round. An
+empty list means only that no accessible element changed within 0.3 s: end the
+batch with `ui_wait` or `wait_window` when the result takes longer, and take a
+screenshot when in doubt.
+
 After a job of two or more rounds that the user may ask for again, save it:
 `recipe_save` with `from_events_since` set to the batch's `events_since`, a
 `use_when` in the user's words and `{{params}}` for values that change. Typed

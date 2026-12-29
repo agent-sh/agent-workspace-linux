@@ -19,6 +19,13 @@ cargo build --manifest-path "$ROOT_DIR/Cargo.toml" >/dev/null
 
 AGENT_WORKSPACE_BIN="$BIN" python3 "$ROOT_DIR/scripts/empty_workspace_smoke.py"
 
+if python3 -c 'import gi; gi.require_version("Gtk", "3.0")' 2>/dev/null; then
+  echo "== ui changes smoke =="
+  AGENT_WORKSPACE_BIN="$BIN" python3 "$ROOT_DIR/scripts/ui_changes_smoke.py"
+else
+  echo "== ui changes smoke skipped: python3-gi with GTK 3 not found =="
+fi
+
 if command -v node >/dev/null 2>&1; then
   echo "== mcp permissions smoke =="
   AGENT_WORKSPACE_BIN="$BIN" node "$ROOT_DIR/scripts/mcp_permissions_smoke.js"

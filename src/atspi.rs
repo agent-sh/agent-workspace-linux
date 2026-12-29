@@ -19,10 +19,14 @@ use zbus::{
     zvariant::{OwnedObjectPath, OwnedValue},
 };
 
+mod changes;
+pub use changes::Snapshot;
+
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const WALK_BUDGET: Duration = Duration::from_secs(15);
+const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 pub const DEFAULT_TREE_DEPTH: usize = 30;
 pub const DEFAULT_TREE_NODES: usize = 400;
 pub const DEFAULT_FIND_DEPTH: usize = 30;
@@ -47,6 +51,7 @@ const STATE_NAMES: &[(u32, &str)] = &[
     (41, "checkable"),
     (43, "read_only"),
 ];
+const STATE_EDITABLE: u32 = 7;
 const STATE_ENABLED: u32 = 8;
 const STATE_FOCUSABLE: u32 = 11;
 const STATE_FOCUSED: u32 = 12;
@@ -213,6 +218,33 @@ impl Node {
         let word = (bit / 32) as usize;
         word < 2 && self.states[word] & (1 << (bit % 32)) != 0
     }
+
+    /// What the element is and which state it is in, without its position.
+    fn facts(&self) -> Map<String, Value> {
+        let mut out = Map::new();
+        out.insert("role".into(), json!(self.role));
+        out.insert("name".into(), json!(self.name));
+        if let Some(id) = &self.accessible_id {
+            out.insert("automation_id".into(), json!(id));
+        }
+        if !self.description.is_empty() && self.description != self.name {
+            out.insert("description".into(), json!(self.description));
+        }
+        let states: Vec<&str> = STATE_NAMES
+            .iter()
+            .filter(|(bit, _)| self.has_state(*bit))
+            .filter(|(bit, _)| ![STATE_ENABLED, STATE_SHOWING, STATE_VISIBLE].contains(bit))
+            .map(|(_, name)| *name)
+            .collect();
+        if !states.is_empty() {
+            out.insert("states".into(), json!(states));
+        }
+        // GTK 4 reports sensitive (24) where other toolkits report enabled.
+        if !self.has_state(STATE_ENABLED) && !self.has_state(24) {
+            out.insert("enabled".into(), json!(false));
+        }
+        out
+    }
 }
 
 pub struct Tree {
@@ -264,27 +296,35 @@ pub fn bus_address(status: &WorkspaceStatus) -> Result<String> {
 
 impl Tree {
     pub fn open(status: &WorkspaceStatus, scope: Scope) -> Result<Self> {
+        let mut tree = Self::connect(status, scope)?;
+        tree.find_roots()?;
+        Ok(tree)
+    }
+
+    fn connect(status: &WorkspaceStatus, scope: Scope) -> Result<Self> {
         let address = bus_address(status)?;
         let connection = zbus::blocking::connection::Builder::address(address.as_str())?
-            .method_timeout(Duration::from_secs(3))
+            .method_timeout(CALL_TIMEOUT)
             .build()
             .context("connect to the workspace accessibility bus")?;
-        let mut tree = Self {
+        Ok(Self {
             connection,
             scope,
             deadline: Instant::now() + WALK_BUDGET,
             toolkit: None,
             roots: Vec::new(),
-        };
-        tree.find_roots()?;
-        Ok(tree)
+        })
+    }
+
+    fn apps(&self) -> Result<Vec<(String, OwnedObjectPath)>> {
+        let registry = proxy(&self.connection, REGISTRY, ROOT_PATH, ACCESSIBLE)?;
+        registry
+            .call("GetChildren", &())
+            .context("list accessible apps in the workspace")
     }
 
     fn find_roots(&mut self) -> Result<()> {
-        let registry = proxy(&self.connection, REGISTRY, ROOT_PATH, ACCESSIBLE)?;
-        let apps: Vec<(String, OwnedObjectPath)> = registry
-            .call("GetChildren", &())
-            .context("list accessible apps in the workspace")?;
+        let apps = self.apps()?;
         let dbus = zbus::blocking::fdo::DBusProxy::new(&self.connection)?;
         let mut matched = Vec::new();
         for (bus, path) in apps {
@@ -471,29 +511,8 @@ impl Tree {
     }
 
     fn describe(&self, node: &Node, detail: bool) -> Value {
-        let mut out = Map::new();
-        out.insert("role".into(), json!(node.role));
-        out.insert("name".into(), json!(node.name));
+        let mut out = node.facts();
         out.insert("depth".into(), json!(node.depth));
-        if let Some(id) = &node.accessible_id {
-            out.insert("automation_id".into(), json!(id));
-        }
-        if !node.description.is_empty() && node.description != node.name {
-            out.insert("description".into(), json!(node.description));
-        }
-        let states: Vec<&str> = STATE_NAMES
-            .iter()
-            .filter(|(bit, _)| node.has_state(*bit))
-            .filter(|(bit, _)| ![STATE_ENABLED, STATE_SHOWING, STATE_VISIBLE].contains(bit))
-            .map(|(_, name)| *name)
-            .collect();
-        if !states.is_empty() {
-            out.insert("states".into(), json!(states));
-        }
-        // GTK 4 reports sensitive (24) where other toolkits report enabled.
-        if !node.has_state(STATE_ENABLED) && !node.has_state(24) {
-            out.insert("enabled".into(), json!(false));
-        }
         if let Some((x, y, width, height)) = self.extents(node) {
             // Elements that are not on screen (closed menus) report
             // i32::MIN positions or a 1x1 size; leave their position out.
@@ -869,7 +888,7 @@ impl Tree {
                 }
             }
         }
-        if has("org.a11y.atspi.Text") || node.has_state(7) {
+        if has("org.a11y.atspi.Text") || node.has_state(STATE_EDITABLE) {
             return Ok(SetValue::NeedsTyping(TypingTarget { tree: self, node }));
         }
         bail!(
