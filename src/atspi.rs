@@ -57,6 +57,7 @@ const STATE_FOCUSABLE: u32 = 11;
 const STATE_FOCUSED: u32 = 12;
 const STATE_SHOWING: u32 = 25;
 const STATE_VISIBLE: u32 = 30;
+const STATE_CHECKABLE: u32 = 41;
 
 /// Which app (and window) a call reaches.
 #[derive(Debug, Clone, Default)]
@@ -269,6 +270,14 @@ fn proxy<'a>(
         .build()?)
 }
 
+/// Whether a call failed because the app did not answer in time.
+fn timed_out(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<zbus::Error>(),
+        Some(zbus::Error::InputOutput(error)) if error.kind() == std::io::ErrorKind::TimedOut
+    )
+}
+
 fn value_string(map: &HashMap<String, OwnedValue>, key: &str) -> String {
     map.get(key)
         .and_then(|value| String::try_from(value.clone()).ok())
@@ -406,8 +415,13 @@ impl Tree {
             "org.freedesktop.DBus.Properties",
         )?;
         // Qt answers Get but not GetAll for its accessibles.
-        let values: HashMap<String, OwnedValue> = match properties.call("GetAll", &(ACCESSIBLE,)) {
+        let all = properties
+            .call("GetAll", &(ACCESSIBLE,))
+            .map_err(anyhow::Error::from);
+        let values: HashMap<String, OwnedValue> = match all {
             Ok(values) => values,
+            // A busy app would let each of the calls below time out too.
+            Err(error) if timed_out(&error) => return Err(error),
             Err(_) => ["Name", "Description", "ChildCount", "AccessibleId"]
                 .into_iter()
                 .filter_map(|key| {

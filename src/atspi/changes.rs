@@ -1,19 +1,18 @@
 //! What a batch changed on screen: every element that shows before the first
 //! step and after the last one, and the difference between the two.
 use super::{proxy, Node, Scope, Tree, ACCESSIBLE};
-use super::{CALL_TIMEOUT, DEFAULT_FIND_DEPTH, DEFAULT_FIND_NODES, WALK_BUDGET};
-use super::{STATE_EDITABLE, STATE_FOCUSABLE, STATE_SHOWING};
+use super::{timed_out, CALL_TIMEOUT, DEFAULT_FIND_NODES, WALK_BUDGET};
+use super::{STATE_CHECKABLE, STATE_EDITABLE, STATE_FOCUSABLE, STATE_SHOWING};
 use crate::workspace::WorkspaceStatus;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
-use std::{
-    collections::{HashMap, HashSet},
-    time::Instant,
-};
+use std::collections::{HashMap, HashSet, VecDeque};
 use zbus::zvariant::OwnedObjectPath;
 
 /// Elements listed per window and kind of change; the rest are counted.
 const MAX_LISTED: usize = 100;
+/// Characters of text read per snapshot; more is too much to hold and compare.
+const MAX_READ_TEXT: usize = 1_000_000;
 /// Longer text is cut down to the part that changed.
 const MAX_LISTED_TEXT: usize = 200;
 /// How much unchanged text is kept around a changed part.
@@ -39,62 +38,55 @@ impl Snapshot {
     /// Read the windows of every app in the workspace. A workspace without
     /// accessible apps gives an empty snapshot.
     pub fn take(status: &WorkspaceStatus) -> Result<Self> {
-        let mut tree = Tree::connect(status, Scope::default())?;
+        let tree = Tree::connect(status, Scope::default())?;
         let mut snapshot = Self::default();
         // GTK 3 lists an open drop-down both in its window and on its own.
         let mut seen = HashSet::new();
-        let mut visited = 0;
+        let mut text_left = MAX_READ_TEXT;
         for (bus, path) in tree.apps()? {
-            let mut asked = Instant::now();
-            let windows = tree.children(&bus, path.as_str()).unwrap_or_default();
+            let windows = present(tree.children(&bus, path.as_str()))?.unwrap_or_default();
             for window in windows {
-                let Ok(node) = tree.node(&window.0, &window.1, 0) else {
+                let Some(node) = present(tree.node(&window.0, &window.1, 0))? else {
                     continue;
                 };
                 let index = snapshot.windows.len();
                 snapshot.windows.push((window.clone(), node.name));
-                tree.roots = vec![window];
                 let mut names = HashSet::new();
-                let walked = tree.walk(DEFAULT_FIND_DEPTH, DEFAULT_FIND_NODES, |node| {
-                    if asked.elapsed() >= CALL_TIMEOUT {
-                        return false;
-                    }
-                    asked = Instant::now();
-                    let key = (node.bus.clone(), node.path.clone());
+                let mut queue = VecDeque::from([window]);
+                while let Some(key) = queue.pop_front() {
+                    tree.check_deadline().map_err(|_| anyhow!("the windows have too many elements to compare in {} s; read workspace_ui_tree instead", WALK_BUDGET.as_secs()))?;
                     if !seen.insert(key.clone()) {
-                        return true;
+                        continue;
+                    }
+                    if seen.len() >= DEFAULT_FIND_NODES {
+                        // The rest would look as if it had appeared or gone.
+                        bail!("the windows have {DEFAULT_FIND_NODES} or more elements, too many to compare; read workspace_ui_tree instead");
+                    }
+                    let Some(node) = present(tree.node(&key.0, &key.1, 0))? else {
+                        continue;
+                    };
+                    if node.child_count > 0 {
+                        queue.extend(present(tree.children(&key.0, &key.1))?.unwrap_or_default());
                     }
                     // GTK 4 also lists the label inside a button, which says
                     // nothing that the button's own name doesn't.
                     if node.role == "label" {
                         if names.contains(&node.name)
-                            && tree.parent_name(node).as_ref() == Some(&node.name)
+                            && tree.parent_name(&node).as_ref() == Some(&node.name)
                         {
-                            return true;
+                            continue;
                         }
                     } else {
                         names.insert(node.name.clone());
                     }
-                    if let Some(facts) = tree.content(node) {
+                    if let Some(facts) = tree.content(&node, &mut text_left)? {
                         snapshot.elements.push(Element {
                             key,
                             window: index,
                             facts,
                         });
                     }
-                    true
-                });
-                // The walk itself only fails when it runs out of time.
-                visited += walked.map_err(|_| anyhow!("the windows have too many elements to compare in {} s; read workspace_ui_tree instead", WALK_BUDGET.as_secs()))?;
-                if visited >= DEFAULT_FIND_NODES {
-                    // The rest would look as if it had appeared or gone.
-                    bail!("the windows have {DEFAULT_FIND_NODES} or more elements, too many to compare; read workspace_ui_tree instead");
                 }
-            }
-            // An app that quits says so at once. One that doesn't answer is
-            // busy, and what it shows would look as if it had gone.
-            if asked.elapsed() >= CALL_TIMEOUT {
-                bail!("an app did not answer within {} s, so its changes are unknown; wait until it is done", CALL_TIMEOUT.as_secs());
             }
         }
         Ok(snapshot)
@@ -156,6 +148,39 @@ impl Snapshot {
     }
 }
 
+/// What was read, or None if the element or its app has gone since it was
+/// listed. Any other failure is an error: what could not be read would look as
+/// if it had gone.
+fn present<T>(read: Result<T>) -> Result<Option<T>> {
+    let error = match read {
+        Ok(value) => return Ok(Some(value)),
+        Err(error) => error,
+    };
+    if timed_out(&error) {
+        bail!(
+            "an app did not answer within {} s, so its changes are unknown; wait until it is done",
+            CALL_TIMEOUT.as_secs()
+        );
+    }
+    let gone = match error.downcast_ref::<zbus::Error>() {
+        Some(zbus::Error::MethodError(name, _, _)) => [
+            "org.freedesktop.DBus.Error.UnknownObject",
+            // GLib's answer for an object that is no longer there.
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            // The bus sends this when the app quits before it answers.
+            "org.freedesktop.DBus.Error.NoReply",
+        ]
+        .contains(&name.as_str()),
+        _ => false,
+    };
+    if gone {
+        return Ok(None);
+    }
+    Err(error.context("an app's elements could not be read, so its changes are unknown"))
+}
+
 impl Tree {
     fn parent_name(&self, node: &Node) -> Option<String> {
         let accessible = proxy(&self.connection, &node.bus, &node.path, ACCESSIBLE).ok()?;
@@ -165,25 +190,50 @@ impl Tree {
     }
 
     /// What a user can see of an element, or None if there is nothing to see.
-    fn content(&self, node: &Node) -> Option<Map<String, Value>> {
+    fn content(&self, node: &Node, text_left: &mut usize) -> Result<Option<Map<String, Value>>> {
         let (mut text, mut value) = (None, None);
-        if node.has_state(STATE_SHOWING)
-            && (node.child_count == 0 || node.has_state(STATE_EDITABLE))
-        {
-            let interfaces = self.interfaces(node);
-            text = self.full_text(node, &interfaces);
-            if interfaces.iter().any(|name| name == "org.a11y.atspi.Value") {
-                value = proxy(
+        if node.has_state(STATE_SHOWING) {
+            let accessible = proxy(&self.connection, &node.bus, &node.path, ACCESSIBLE)?;
+            let interfaces: Vec<String> =
+                match optional(accessible.call("GetInterfaces", &()).map_err(Into::into))? {
+                    Some(interfaces) => interfaces,
+                    None => return Ok(None),
+                };
+            let has = |interface: &str| interfaces.iter().any(|name| name == interface);
+            if has("org.a11y.atspi.Text") {
+                let of = proxy(
+                    &self.connection,
+                    &node.bus,
+                    &node.path,
+                    "org.a11y.atspi.Text",
+                )?;
+                let count: i32 =
+                    optional(of.get_property("CharacterCount").map_err(Into::into))?.unwrap_or(0);
+                *text_left = text_left
+                    .checked_sub(count.max(0) as usize)
+                    .ok_or_else(|| anyhow!("the windows have more than {MAX_READ_TEXT} characters of text, too much to compare; use workspace_ui_read or a screenshot instead"))?;
+                text = optional(of.call("GetText", &(0i32, count)).map_err(Into::into))?;
+            }
+            if has("org.a11y.atspi.Value") {
+                let of = proxy(
                     &self.connection,
                     &node.bus,
                     &node.path,
                     "org.a11y.atspi.Value",
-                )
-                .ok()
-                .and_then(|value| value.get_property("CurrentValue").ok());
+                )?;
+                value = optional(of.get_property("CurrentValue").map_err(Into::into))?;
             }
         }
-        visible_facts(node, text, value)
+        Ok(visible_facts(node, text, value))
+    }
+}
+
+/// Some toolkits list an interface that they don't answer; only an app that is
+/// too busy makes the snapshot unusable.
+fn optional<T>(read: Result<T>) -> Result<Option<T>> {
+    match read {
+        Err(error) if timed_out(&error) => present(Err(error)),
+        read => Ok(read.ok()),
     }
 }
 
@@ -207,14 +257,25 @@ fn visible_facts(
         }
     }
     if let Some(text) = text {
-        if !text.is_empty() && text != node.name && node.role != "password text" {
+        // A label's text repeats its name; a field's name is not its content.
+        let repeats_name = text == node.name && !node.has_state(STATE_EDITABLE);
+        // U+FFFC stands for a child, which is listed on its own.
+        let only_children =
+            text.contains('\u{fffc}') && text.chars().all(|c| c == '\u{fffc}' || c.is_whitespace());
+        if !text.is_empty() && !repeats_name && !only_children && node.role != "password text" {
             facts.insert("text".into(), json!(text));
         }
     }
     if let Some(value) = value {
         facts.insert("value".into(), json!(value));
     }
+    // Not every toolkit sets the checkable state.
+    let checkable = node.has_state(STATE_CHECKABLE)
+        || ["check", "radio", "toggle", "switch"]
+            .iter()
+            .any(|kind| node.role.contains(kind));
     let has_content = !node.name.is_empty()
+        || checkable
         || node.has_state(STATE_FOCUSABLE)
         || facts.contains_key("text")
         || facts.contains_key("value");
@@ -374,10 +435,55 @@ mod tests {
             facts(node("label", "Total", &shown), Some("Total"), None),
             Some(json!({"role": "label", "name": "Total"}))
         );
+        let editable = [STATE_SHOWING, STATE_ENABLED, STATE_EDITABLE];
+        assert_eq!(
+            facts(node("text", "Title", &editable), Some("Title"), None),
+            Some(json!({"role": "text", "name": "Title", "states": ["editable"], "text": "Title"}))
+        );
+        assert_eq!(
+            facts(
+                node("paragraph", "", &shown),
+                Some("\u{fffc} \u{fffc}"),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            facts(node("paragraph", "", &shown), Some("See \u{fffc}"), None),
+            Some(json!({"role": "paragraph", "name": "", "text": "See \u{fffc}"}))
+        );
+        assert_eq!(
+            facts(node("check box", "", &shown), None, None),
+            Some(json!({"role": "check box", "name": ""}))
+        );
         assert_eq!(
             facts(node("progress bar", "", &shown), None, Some(0.5)),
             Some(json!({"role": "progress bar", "name": "", "value": 0.5}))
         );
+    }
+
+    #[test]
+    fn only_what_has_gone_is_left_out_of_a_snapshot() {
+        let failed = |name: &str| {
+            let call = zbus::message::Message::method_call("/", "Get")
+                .unwrap()
+                .build(&())
+                .unwrap();
+            let reply = zbus::message::Message::error(&call.header(), name)
+                .unwrap()
+                .build(&())
+                .unwrap();
+            present::<()>(Err(zbus::Error::from(reply).into()))
+        };
+        assert_eq!(present(Ok(1)).unwrap(), Some(1));
+        assert_eq!(
+            failed("org.freedesktop.DBus.Error.UnknownObject").unwrap(),
+            None
+        );
+        assert!(failed("org.freedesktop.DBus.Error.Failed").is_err());
+        let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        let busy = present::<()>(Err(zbus::Error::from(timeout).into())).unwrap_err();
+        assert!(busy.to_string().contains("did not answer"), "{busy}");
     }
 
     #[test]

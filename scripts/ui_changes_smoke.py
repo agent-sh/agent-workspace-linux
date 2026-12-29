@@ -17,13 +17,18 @@ if sys.argv[1:] == ["--fixture"]:
     window.add(box)
     status = Gtk.Label(label="Idle")
     entry = Gtk.Entry()
+    entry.get_accessible().set_name("Title")
+    # The link makes this a read-only text with a child.
+    log = Gtk.Label(label='Empty <a href="about:blank">Help</a>', use_markup=True)
+    log.get_accessible().set_name("Log")
     connect, ask = Gtk.Button(label="Connected", sensitive=False), Gtk.Button(label="Ask")
     entry.connect("changed", lambda _: connect.set_sensitive(True))
+    entry.connect("activate", lambda _: log.set_markup('Saved <a href="about:blank">Help</a>'))
     connect.connect("clicked", lambda _: status.set_label("Connected"))
     dialog = Gtk.Window(title="Really?")
     dialog.add(Gtk.Button(label="Yes"))
     ask.connect("clicked", lambda _: dialog.show_all())
-    for widget in (entry, connect, ask, status):
+    for widget in (entry, connect, ask, log, status):
         box.add(widget)
     window.show_all()
     Gtk.main()
@@ -53,16 +58,25 @@ with tempfile.TemporaryDirectory(prefix="awl.") as directory:
             {"action": "launch", "command": sys.executable, "args": [__file__, "--fixture"], "wait_window": True},
             {"action": "ui_wait", "name": "Ask", "window": FIXTURE})
         assert opened["window"] == "Changes fixture" and opened["opened"], opened
-        assert {"role": "label", "name": "Idle"}.items() <= opened["appeared"][-1].items(), opened
+        # Newer AT-SPI versions call a push button a button.
+        BUTTON, = {element["role"] for element in opened["appeared"] if element["name"] == "Ask"}
+        assert any({"role": "label", "name": "Idle"}.items() <= element.items() for element in opened["appeared"]), opened
 
         assert changes({"action": "wait", "ms": 1}) == []
         assert "ui_changes" not in batch({"action": "wait", "ms": 1})
 
         typed, = changes({"action": "ui_set_value", "role": "text", "value": "hello", "window": FIXTURE})
         assert typed["changed"] == [
-            {"role": "text", "name": "", "text": ["", "hello"]},
-            {"role": "push button", "name": "Connected", "enabled": [False, True]},
+            {"role": "text", "name": "Title", "text": ["", "hello"]},
+            {"role": BUTTON, "name": "Connected", "enabled": [False, True]},
         ], typed
+
+        # A field can hold the same text as its own name.
+        titled, = changes({"action": "ui_set_value", "role": "text", "value": "Title", "window": FIXTURE})
+        assert titled["changed"] == [{"role": "text", "name": "Title", "text": ["hello", "Title"]}], titled
+
+        saved, = changes({"action": "ui_invoke", "role": "text", "window": FIXTURE})
+        assert saved["changed"] == [{"role": "label", "name": "Log", "text": ["Empty Help", "Saved Help"]}], saved
 
         # The label now reads the same as the button above it.
         pressed, = changes({"action": "ui_invoke", "name": "Connected", "window": FIXTURE})

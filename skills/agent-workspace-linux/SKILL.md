@@ -189,7 +189,9 @@ trees: new dialogs and menus, buttons that became enabled, new label and field
 text. Add `screenshot=false` when that tells you enough for the next round. An
 empty list means only that no accessible element changed within 0.3 s: end the
 batch with `ui_wait` or `wait_window` when the result takes longer, and take a
-screenshot when in doubt.
+screenshot when in doubt. The text of a field that changed is listed as it was and
+as it is. Password fields are left out, but some GTK 4 apps don't mark theirs, so
+leave `ui_changes` off while you fill in or clear a secret there.
 
 After a job of two or more rounds that the user may ask for again, save it:
 `recipe_save` with `from_events_since` set to the batch's `events_since`, a
