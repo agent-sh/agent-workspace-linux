@@ -78,10 +78,8 @@ impl Snapshot {
                         snapshot.elements.push(Element {
                             key,
                             window: index,
+                            repeats_parent: repeats_parent(&facts, &parent),
                             facts,
-                            repeats_parent: node.role == "label"
-                                && !parent.is_empty()
-                                && node.name == parent,
                         });
                     }
                 }
@@ -203,10 +201,10 @@ impl Tree {
             let has = |interface: &str| interfaces.iter().any(|name| name == interface);
             // GTK 4.14 calls a password field a text box; only the number of
             // its role tells them apart.
-            let password = has("org.a11y.atspi.EditableText")
+            if has("org.a11y.atspi.Text")
                 && present(accessible.call("GetRole", &()).map_err(Into::into))?
-                    .is_none_or(|role: u32| role == ROLE_PASSWORD_TEXT);
-            if has("org.a11y.atspi.Text") && !password {
+                    .is_some_and(|role: u32| role != ROLE_PASSWORD_TEXT)
+            {
                 let of = proxy(
                     &self.connection,
                     &node.bus,
@@ -296,6 +294,14 @@ fn repeats_name(facts: &Map<String, Value>) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|states| states.iter().any(|state| state == "editable"));
     !editable && facts.get("text") == facts.get("name")
+}
+
+/// Whether an element is a label that shows nothing but its parent's name.
+fn repeats_parent(facts: &Map<String, Value>, parent: &str) -> bool {
+    facts["role"] == "label"
+        && !parent.is_empty()
+        && facts["name"] == parent
+        && (!facts.contains_key("text") || repeats_name(facts))
 }
 
 /// The facts that differ, each as [before, after], after the role and name.
@@ -580,7 +586,8 @@ mod tests {
         let form = |elements: &[(&str, Value)]| {
             let mut form = snapshot(&[("Form", elements)]);
             if let [button, label] = &mut form.elements[..] {
-                label.repeats_parent = button.facts["name"] == label.facts["name"];
+                let parent = button.facts["name"].as_str().expect("a name is a string");
+                label.repeats_parent = repeats_parent(&label.facts, parent);
             }
             form
         };
@@ -601,6 +608,14 @@ mod tests {
         assert_eq!(
             changes(&save, &[]),
             json!({"window": "Form", "gone": [{"role": "button", "name": "Save"}]})
+        );
+        let log = |text: &str| {
+            let label = json!({"role": "label", "name": "Log", "text": text});
+            [button("Log"), ("2", label)]
+        };
+        assert_eq!(
+            changes(&log("one"), &log("two")),
+            json!({"window": "Form", "changed": [{"role": "label", "name": "Log", "text": ["one", "two"]}]})
         );
     }
 
