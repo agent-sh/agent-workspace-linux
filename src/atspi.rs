@@ -48,6 +48,7 @@ const STATE_NAMES: &[(u32, &str)] = &[
     (23, "selected"),
     (25, "showing"),
     (30, "visible"),
+    (32, "indeterminate"),
     (41, "checkable"),
     (43, "read_only"),
 ];

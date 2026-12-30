@@ -7,7 +7,6 @@ use crate::workspace::WorkspaceStatus;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
-use zbus::zvariant::OwnedObjectPath;
 
 /// Elements listed per window and kind of change; the rest are counted.
 const MAX_LISTED: usize = 100;
@@ -17,6 +16,9 @@ const MAX_READ_TEXT: usize = 1_000_000;
 const MAX_LISTED_TEXT: usize = 200;
 /// How much unchanged text is kept around a changed part.
 const TEXT_CONTEXT: usize = 20;
+
+/// ATSPI_ROLE_PASSWORD_TEXT from at-spi2-core atspi-constants.h.
+const ROLE_PASSWORD_TEXT: u32 = 40;
 
 /// D-Bus name and object path, which stay the same while an element lives.
 type Key = (String, String);
@@ -32,6 +34,9 @@ struct Element {
     key: Key,
     window: usize,
     facts: Map<String, Value>,
+    /// GTK 4 also lists the label inside a button, which says nothing that
+    /// the button's own name doesn't.
+    repeats_parent: bool,
 }
 
 impl Snapshot {
@@ -51,10 +56,10 @@ impl Snapshot {
                 };
                 let index = snapshot.windows.len();
                 snapshot.windows.push((window.clone(), node.name));
-                let mut names = HashSet::new();
-                let mut queue = VecDeque::from([window]);
-                while let Some(key) = queue.pop_front() {
-                    tree.check_deadline().map_err(|_| anyhow!("the windows have too many elements to compare in {} s; read workspace_ui_tree instead", WALK_BUDGET.as_secs()))?;
+                // Each with the name of its parent.
+                let mut queue = VecDeque::from([(window.clone(), String::new())]);
+                while let Some((key, parent)) = queue.pop_front() {
+                    tree.check_deadline().map_err(|_| anyhow!("reading the windows took longer than {} s: they have too many elements, or an app is slow; use a screenshot instead", WALK_BUDGET.as_secs()))?;
                     if !seen.insert(key.clone()) {
                         continue;
                     }
@@ -66,26 +71,24 @@ impl Snapshot {
                         continue;
                     };
                     if node.child_count > 0 {
-                        queue.extend(present(tree.children(&key.0, &key.1))?.unwrap_or_default());
-                    }
-                    // GTK 4 also lists the label inside a button, which says
-                    // nothing that the button's own name doesn't.
-                    if node.role == "label" {
-                        if names.contains(&node.name)
-                            && tree.parent_name(&node)?.as_ref() == Some(&node.name)
-                        {
-                            continue;
-                        }
-                    } else {
-                        names.insert(node.name.clone());
+                        let children = present(tree.children(&key.0, &key.1))?.unwrap_or_default();
+                        queue.extend(children.into_iter().map(|key| (key, node.name.clone())));
                     }
                     if let Some(facts) = tree.content(&node, &mut text_left)? {
                         snapshot.elements.push(Element {
                             key,
                             window: index,
                             facts,
+                            repeats_parent: node.role == "label"
+                                && !parent.is_empty()
+                                && node.name == parent,
                         });
                     }
+                }
+                // Only a part may have been read of a window that just closed.
+                if present(tree.node(&window.0, &window.1, 0))?.is_none() {
+                    snapshot.windows.truncate(index);
+                    snapshot.elements.retain(|element| element.window != index);
                 }
             }
         }
@@ -107,6 +110,7 @@ impl Snapshot {
             let mut changed = Vec::new();
             for element in self.elements.iter().filter(|e| e.window == index) {
                 match old.get(&element.key) {
+                    Some(old) if old.repeats_parent && element.repeats_parent => {}
                     Some(old) => changed.extend(difference(&old.facts, &element.facts)),
                     // Toolkits rebuild list rows; one that says the same as
                     // before is not news.
@@ -114,6 +118,7 @@ impl Snapshot {
                         before.windows[old.window].0 == *key && old.facts == element.facts
                     }) {
                         Some(same) => drop(gone.swap_remove(same)),
+                        None if element.repeats_parent => {}
                         None => appeared.push(shortened(&element.facts)),
                     },
                 }
@@ -121,7 +126,7 @@ impl Snapshot {
             let old_window = before.windows.iter().position(|(old, _)| old == key);
             let removed = gone
                 .iter()
-                .filter(|old| Some(old.window) == old_window)
+                .filter(|old| Some(old.window) == old_window && !old.repeats_parent)
                 .map(|old| {
                     let facts = shortened(&old.facts);
                     json!({"role": facts["role"], "name": facts["name"]})
@@ -149,7 +154,8 @@ impl Snapshot {
 }
 
 /// What was read, or None if the element or its app has gone since it was
-/// listed. Any other failure is an error: what could not be read would look as
+/// listed, or doesn't have it: some toolkits list an interface that they don't
+/// answer. Any other failure is an error: what could not be read would look as
 /// if it had gone.
 fn present<T>(read: Result<T>) -> Result<Option<T>> {
     let error = match read {
@@ -167,6 +173,8 @@ fn present<T>(read: Result<T>) -> Result<Option<T>> {
             "org.freedesktop.DBus.Error.UnknownObject",
             // GLib's answer for an object that is no longer there.
             "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.UnknownProperty",
             "org.freedesktop.DBus.Error.ServiceUnknown",
             "org.freedesktop.DBus.Error.NameHasNoOwner",
             // The bus sends this when the app quits before it answers.
@@ -182,29 +190,23 @@ fn present<T>(read: Result<T>) -> Result<Option<T>> {
 }
 
 impl Tree {
-    fn parent_name(&self, node: &Node) -> Result<Option<String>> {
-        let accessible = proxy(&self.connection, &node.bus, &node.path, ACCESSIBLE)?;
-        let parent: Option<(String, OwnedObjectPath)> =
-            optional(accessible.get_property("Parent").map_err(Into::into))?;
-        let Some((bus, path)) = parent else {
-            return Ok(None);
-        };
-        let parent = proxy(&self.connection, &bus, path.as_str(), ACCESSIBLE)?;
-        optional(parent.get_property("Name").map_err(Into::into))
-    }
-
     /// What a user can see of an element, or None if there is nothing to see.
     fn content(&self, node: &Node, text_left: &mut usize) -> Result<Option<Map<String, Value>>> {
         let (mut text, mut value) = (None, None);
         if node.has_state(STATE_SHOWING) {
             let accessible = proxy(&self.connection, &node.bus, &node.path, ACCESSIBLE)?;
             let interfaces: Vec<String> =
-                match optional(accessible.call("GetInterfaces", &()).map_err(Into::into))? {
+                match present(accessible.call("GetInterfaces", &()).map_err(Into::into))? {
                     Some(interfaces) => interfaces,
                     None => return Ok(None),
                 };
             let has = |interface: &str| interfaces.iter().any(|name| name == interface);
-            if has("org.a11y.atspi.Text") {
+            // GTK 4.14 calls a password field a text box; only the number of
+            // its role tells them apart.
+            let password = has("org.a11y.atspi.EditableText")
+                && present(accessible.call("GetRole", &()).map_err(Into::into))?
+                    .is_none_or(|role: u32| role == ROLE_PASSWORD_TEXT);
+            if has("org.a11y.atspi.Text") && !password {
                 let of = proxy(
                     &self.connection,
                     &node.bus,
@@ -212,11 +214,11 @@ impl Tree {
                     "org.a11y.atspi.Text",
                 )?;
                 let count: i32 =
-                    optional(of.get_property("CharacterCount").map_err(Into::into))?.unwrap_or(0);
+                    present(of.get_property("CharacterCount").map_err(Into::into))?.unwrap_or(0);
                 *text_left = text_left
                     .checked_sub(count.max(0) as usize)
                     .ok_or_else(|| anyhow!("the windows have more than {MAX_READ_TEXT} characters of text, too much to compare; use workspace_ui_read or a screenshot instead"))?;
-                text = optional(of.call("GetText", &(0i32, count)).map_err(Into::into))?;
+                text = present(of.call("GetText", &(0i32, count)).map_err(Into::into))?;
             }
             if has("org.a11y.atspi.Value") {
                 let of = proxy(
@@ -225,19 +227,10 @@ impl Tree {
                     &node.path,
                     "org.a11y.atspi.Value",
                 )?;
-                value = optional(of.get_property("CurrentValue").map_err(Into::into))?;
+                value = present(of.get_property("CurrentValue").map_err(Into::into))?;
             }
         }
         Ok(visible_facts(node, text, value))
-    }
-}
-
-/// Some toolkits list an interface that they don't answer; only an app that is
-/// too busy makes the snapshot unusable.
-fn optional<T>(read: Result<T>) -> Result<Option<T>> {
-    match read {
-        Err(error) if timed_out(&error) => present(Err(error)),
-        read => Ok(read.ok()),
     }
 }
 
@@ -248,7 +241,7 @@ fn visible_facts(
 ) -> Option<Map<String, Value>> {
     // Where a scroll bar is says less than what it scrolls. GTK 4 gives it a
     // nameless part with the same value.
-    let unnamed_part = node.role == "generic" && node.name.is_empty();
+    let unnamed_part = node.role == "generic" && node.name.is_empty() && text.is_none();
     if !node.has_state(STATE_SHOWING) || node.role == "scroll bar" || unnamed_part {
         return None;
     }
@@ -404,6 +397,7 @@ mod tests {
                     key: ("bus".into(), id.to_string()),
                     window: index,
                     facts: facts.as_object().expect("facts are an object").clone(),
+                    repeats_parent: false,
                 });
             }
         }
@@ -499,6 +493,10 @@ mod tests {
             failed("org.freedesktop.DBus.Error.UnknownObject").unwrap(),
             None
         );
+        assert_eq!(
+            failed("org.freedesktop.DBus.Error.UnknownProperty").unwrap(),
+            None
+        );
         assert!(failed("org.freedesktop.DBus.Error.Failed").is_err());
         let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
         let busy = present::<()>(Err(zbus::Error::from(timeout).into())).unwrap_err();
@@ -572,6 +570,37 @@ mod tests {
         assert_eq!(
             after.changes_since(&before),
             json!([{"window": "List", "appeared": [row("b")]}])
+        );
+    }
+
+    #[test]
+    fn a_label_that_repeats_its_button_is_listed_only_when_it_stops_or_starts() {
+        let button = |name: &str| ("1", json!({"role": "button", "name": name}));
+        let label = |name: &str| ("2", json!({"role": "label", "name": name, "text": name}));
+        let form = |elements: &[(&str, Value)]| {
+            let mut form = snapshot(&[("Form", elements)]);
+            if let [button, label] = &mut form.elements[..] {
+                label.repeats_parent = button.facts["name"] == label.facts["name"];
+            }
+            form
+        };
+        let changes = |old: &[_], new: &[_]| form(new).changes_since(&form(old))[0].clone();
+        let save = [button("Save"), label("Save")];
+        assert_eq!(
+            changes(&save, &[button("Open"), label("Open")]),
+            json!({"window": "Form", "changed": [{"role": "button", "name": ["Save", "Open"]}]})
+        );
+        assert_eq!(
+            changes(&save, &[button("Save"), label("Saving")]),
+            json!({"window": "Form", "changed": [{"role": "label", "name": ["Save", "Saving"]}]})
+        );
+        assert_eq!(
+            changes(&[], &save),
+            json!({"window": "Form", "appeared": [{"role": "button", "name": "Save"}]})
+        );
+        assert_eq!(
+            changes(&save, &[]),
+            json!({"window": "Form", "gone": [{"role": "button", "name": "Save"}]})
         );
     }
 
