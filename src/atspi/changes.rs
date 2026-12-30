@@ -2,7 +2,7 @@
 //! step and after the last one, and the difference between the two.
 use super::{proxy, Node, Scope, Tree, ACCESSIBLE};
 use super::{timed_out, CALL_TIMEOUT, DEFAULT_FIND_NODES, WALK_BUDGET};
-use super::{STATE_CHECKABLE, STATE_EDITABLE, STATE_FOCUSABLE, STATE_SHOWING};
+use super::{STATE_CHECKABLE, STATE_FOCUSABLE, STATE_SHOWING};
 use crate::workspace::WorkspaceStatus;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
@@ -72,7 +72,7 @@ impl Snapshot {
                     // nothing that the button's own name doesn't.
                     if node.role == "label" {
                         if names.contains(&node.name)
-                            && tree.parent_name(&node).as_ref() == Some(&node.name)
+                            && tree.parent_name(&node)?.as_ref() == Some(&node.name)
                         {
                             continue;
                         }
@@ -182,11 +182,15 @@ fn present<T>(read: Result<T>) -> Result<Option<T>> {
 }
 
 impl Tree {
-    fn parent_name(&self, node: &Node) -> Option<String> {
-        let accessible = proxy(&self.connection, &node.bus, &node.path, ACCESSIBLE).ok()?;
-        let (bus, path): (String, OwnedObjectPath) = accessible.get_property("Parent").ok()?;
-        let parent = proxy(&self.connection, &bus, path.as_str(), ACCESSIBLE).ok()?;
-        parent.get_property("Name").ok()
+    fn parent_name(&self, node: &Node) -> Result<Option<String>> {
+        let accessible = proxy(&self.connection, &node.bus, &node.path, ACCESSIBLE)?;
+        let parent: Option<(String, OwnedObjectPath)> =
+            optional(accessible.get_property("Parent").map_err(Into::into))?;
+        let Some((bus, path)) = parent else {
+            return Ok(None);
+        };
+        let parent = proxy(&self.connection, &bus, path.as_str(), ACCESSIBLE)?;
+        optional(parent.get_property("Name").map_err(Into::into))
     }
 
     /// What a user can see of an element, or None if there is nothing to see.
@@ -257,12 +261,10 @@ fn visible_facts(
         }
     }
     if let Some(text) = text {
-        // A label's text repeats its name; a field's name is not its content.
-        let repeats_name = text == node.name && !node.has_state(STATE_EDITABLE);
         // U+FFFC stands for a child, which is listed on its own.
         let only_children =
             text.contains('\u{fffc}') && text.chars().all(|c| c == '\u{fffc}' || c.is_whitespace());
-        if !text.is_empty() && !repeats_name && !only_children && node.role != "password text" {
+        if !text.is_empty() && !only_children && node.role != "password text" {
             facts.insert("text".into(), json!(text));
         }
     }
@@ -293,6 +295,16 @@ fn list(entry: &mut Map<String, Value>, kind: &str, mut items: Vec<Value>) {
     entry.insert(kind.into(), Value::Array(items));
 }
 
+/// Whether the text only repeats the name, as a label's does. An editable
+/// field's name is not its content.
+fn repeats_name(facts: &Map<String, Value>) -> bool {
+    let editable = facts
+        .get("states")
+        .and_then(Value::as_array)
+        .is_some_and(|states| states.iter().any(|state| state == "editable"));
+    !editable && facts.get("text") == facts.get("name")
+}
+
 /// The facts that differ, each as [before, after], after the role and name.
 fn difference(old: &Map<String, Value>, new: &Map<String, Value>) -> Option<Value> {
     if old == new {
@@ -301,7 +313,11 @@ fn difference(old: &Map<String, Value>, new: &Map<String, Value>) -> Option<Valu
     let mut out = Map::new();
     out.insert("role".into(), new["role"].clone());
     out.insert("name".into(), shortened(new)["name"].clone());
+    let only_name = repeats_name(old) && repeats_name(new);
     for key in new.keys().chain(old.keys()) {
+        if only_name && key == "text" {
+            continue;
+        }
         // What it means when a fact is left out.
         let missing = match key.as_str() {
             "enabled" => json!(true),
@@ -324,6 +340,9 @@ fn difference(old: &Map<String, Value>, new: &Map<String, Value>) -> Option<Valu
 
 fn shortened(facts: &Map<String, Value>) -> Value {
     let mut out = facts.clone();
+    if repeats_name(facts) {
+        out.remove("text");
+    }
     for value in out.values_mut() {
         if let Some(text) = value.as_str() {
             *value = json!(cut(text.chars(), 0, 0));
@@ -371,7 +390,7 @@ fn cut(text: impl Iterator<Item = char> + Clone, start: usize, end: usize) -> St
 
 #[cfg(test)]
 mod tests {
-    use super::super::{STATE_ENABLED, STATE_FOCUSED};
+    use super::super::{STATE_EDITABLE, STATE_ENABLED, STATE_FOCUSED};
     use super::*;
 
     /// A snapshot of windows, each a title with the id and facts of its elements.
@@ -433,7 +452,7 @@ mod tests {
         );
         assert_eq!(
             facts(node("label", "Total", &shown), Some("Total"), None),
-            Some(json!({"role": "label", "name": "Total"}))
+            Some(json!({"role": "label", "name": "Total", "text": "Total"}))
         );
         let editable = [STATE_SHOWING, STATE_ENABLED, STATE_EDITABLE];
         assert_eq!(
@@ -553,6 +572,38 @@ mod tests {
         assert_eq!(
             after.changes_since(&before),
             json!([{"window": "List", "appeared": [row("b")]}])
+        );
+    }
+
+    #[test]
+    fn text_is_left_out_only_where_it_repeats_the_name() {
+        let label = |name: &str, text: &str| json!({"role": "label", "name": name, "text": text});
+        let changes = |old: Value, new: Value| {
+            snapshot(&[("Form", &[("1", new)])])
+                .changes_since(&snapshot(&[("Form", &[("1", old)])]))[0]["changed"][0]
+                .clone()
+        };
+        assert_eq!(
+            changes(label("Idle", "Idle"), label("Done", "Done")),
+            json!({"role": "label", "name": ["Idle", "Done"]})
+        );
+        assert_eq!(
+            changes(label("Title", "draft"), label("Title", "Title")),
+            json!({"role": "label", "name": "Title", "text": ["draft", "Title"]})
+        );
+        assert_eq!(
+            changes(label("Title", "Title"), label("Title", "draft")),
+            json!({"role": "label", "name": "Title", "text": ["Title", "draft"]})
+        );
+        let field =
+            json!({"role": "text", "name": "Title", "states": ["editable"], "text": "Title"});
+        let after = snapshot(&[(
+            "Form",
+            &[("1", label("Idle", "Idle")), ("2", field.clone())],
+        )]);
+        assert_eq!(
+            after.changes_since(&snapshot(&[("Form", &[])]))[0]["appeared"],
+            json!([{"role": "label", "name": "Idle"}, field])
         );
     }
 

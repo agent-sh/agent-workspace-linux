@@ -425,12 +425,17 @@ impl Tree {
             Err(_) => ["Name", "Description", "ChildCount", "AccessibleId"]
                 .into_iter()
                 .filter_map(|key| {
-                    properties
+                    let value = properties
                         .call::<_, _, OwnedValue>("Get", &(ACCESSIBLE, key))
-                        .ok()
-                        .map(|value| (key.to_string(), value))
+                        .map_err(anyhow::Error::from);
+                    match value {
+                        Ok(value) => Some(Ok((key.to_string(), value))),
+                        // Without its ChildCount an element looks empty.
+                        Err(error) if timed_out(&error) => Some(Err(error)),
+                        Err(_) => None,
+                    }
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
         };
         let accessible = proxy(&self.connection, bus, path, ACCESSIBLE)?;
         let role: String = accessible.call("GetRoleName", &())?;

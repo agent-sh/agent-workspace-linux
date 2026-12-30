@@ -24,7 +24,7 @@ if sys.argv[1:] == ["--fixture"]:
     connect, ask = Gtk.Button(label="Connected", sensitive=False), Gtk.Button(label="Ask")
     entry.connect("changed", lambda _: connect.set_sensitive(True))
     entry.connect("activate", lambda _: log.set_markup('Saved <a href="about:blank">Help</a>'))
-    connect.connect("clicked", lambda _: status.set_label("Connected"))
+    connect.connect("clicked", lambda _: (status.set_label("Connected"), log.set_text("Log")))
     dialog = Gtk.Window(title="Really?")
     dialog.add(Gtk.Button(label="Yes"))
     ask.connect("clicked", lambda _: dialog.show_all())
@@ -60,7 +60,8 @@ with tempfile.TemporaryDirectory(prefix="awl.") as directory:
         assert opened["window"] == "Changes fixture" and opened["opened"], opened
         # Newer AT-SPI versions call a push button a button.
         BUTTON, = {element["role"] for element in opened["appeared"] if element["name"] == "Ask"}
-        assert any({"role": "label", "name": "Idle"}.items() <= element.items() for element in opened["appeared"]), opened
+        idle, = [element for element in opened["appeared"] if element["name"] == "Idle"]
+        assert idle["role"] == "label" and "text" not in idle, opened
 
         assert changes({"action": "wait", "ms": 1}) == []
         assert "ui_changes" not in batch({"action": "wait", "ms": 1})
@@ -78,9 +79,11 @@ with tempfile.TemporaryDirectory(prefix="awl.") as directory:
         saved, = changes({"action": "ui_invoke", "role": "text", "window": FIXTURE})
         assert saved["changed"] == [{"role": "label", "name": "Log", "text": ["Empty Help", "Saved Help"]}], saved
 
-        # The label now reads the same as the button above it.
+        # One label now reads the same as the button above it, the other as its own name.
         pressed, = changes({"action": "ui_invoke", "name": "Connected", "window": FIXTURE})
-        assert pressed["changed"] == [{"role": "label", "name": ["Idle", "Connected"]}], pressed
+        log, status = pressed["changed"]
+        assert log["name"] == "Log" and log["text"] == ["Saved Help", "Log"], pressed
+        assert status == {"role": "label", "name": ["Idle", "Connected"]}, pressed
 
         asked, = changes({"action": "ui_invoke", "name": "Ask", "window": FIXTURE})
         assert asked["window"] == "Really?" and asked["opened"], asked
