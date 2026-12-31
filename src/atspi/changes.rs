@@ -63,9 +63,9 @@ impl Snapshot {
                     if !seen.insert(key.clone()) {
                         continue;
                     }
-                    if seen.len() >= DEFAULT_FIND_NODES {
+                    if seen.len() > DEFAULT_FIND_NODES {
                         // The rest would look as if it had appeared or gone.
-                        bail!("the windows have {DEFAULT_FIND_NODES} or more elements, too many to compare; read workspace_ui_tree instead");
+                        bail!("the windows have more than {DEFAULT_FIND_NODES} elements, too many to compare; read workspace_ui_tree instead");
                     }
                     let Some(node) = present(tree.node(&key.0, &key.1, 0))? else {
                         continue;
