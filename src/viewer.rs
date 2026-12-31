@@ -3825,7 +3825,8 @@ fn maybe_spawn_x11_replacement(options: &ViewerOptions) -> Result<bool> {
 }
 
 fn normal_window_options(cx: &App) -> WindowOptions {
-    let preferences = load_sanitized_preferences(cx);
+    let (displays, _) = visible_display_bounds(cx);
+    let preferences = wayland_window_preferences(load_viewer_preferences(), &displays);
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(overlay_bounds(cx, &preferences))),
         titlebar: None,
@@ -3842,6 +3843,28 @@ fn normal_window_options(cx: &App) -> WindowOptions {
         window_background: WindowBackgroundAppearance::Blurred,
         ..Default::default()
     }
+}
+
+/// GPUI divides output dimensions by the integer wl_output scale, while the
+/// surface can use a fractional scale. Let the compositor fit the window and
+/// never write a repair based on those approximate bounds back to disk.
+fn wayland_window_preferences(
+    mut preferences: ViewerPreferences,
+    displays: &[Bounds<Pixels>],
+) -> ViewerPreferences {
+    // Rounding a scale just above 1 up to 2 can nearly halve the reported
+    // size. Only guard against runaway X11 sizes that exceed even that
+    // allowance on every display, since Wayland controls window placement.
+    if !displays.is_empty()
+        && displays.iter().all(|display| {
+            preferences.width > display.size.width.as_f32() * 2.0
+                || preferences.height > display.size.height.as_f32() * 2.0
+        })
+    {
+        preferences.width = OVERLAY_WIDTH;
+        preferences.height = OVERLAY_HEIGHT;
+    }
+    preferences
 }
 
 fn x11_window_options(cx: &App) -> WindowOptions {
@@ -6350,6 +6373,36 @@ mod tests {
         assert_eq!(repaired.height, OVERLAY_HEIGHT);
         assert_eq!(repaired.x, Some((1440.0 - OVERLAY_WIDTH) * 0.5));
         assert_eq!(repaired.y, Some((900.0 - OVERLAY_HEIGHT) * 0.5));
+    }
+
+    #[test]
+    fn wayland_restores_fractional_sizes_but_not_runaway_x11_geometry() {
+        let display = Bounds {
+            origin: point(px(0.0), px(0.0)),
+            size: size(px(1280.0), px(800.0)),
+        };
+        // The same 2560x1600 output reports scale 2 at both 150% and 125%.
+        for (width, height) in [(1707.0, 993.0), (2000.0, 1210.0)] {
+            let saved = ViewerPreferences {
+                width,
+                height,
+                x: Some(0.0),
+                y: Some(0.0),
+                ..ViewerPreferences::default()
+            };
+            assert_eq!(wayland_window_preferences(saved.clone(), &[display]), saved);
+        }
+
+        let runaway = ViewerPreferences {
+            width: 32768.0,
+            height: 36864.0,
+            ..ViewerPreferences::default()
+        };
+        let opened = wayland_window_preferences(runaway, &[display]);
+        assert_eq!(
+            (opened.width, opened.height),
+            (OVERLAY_WIDTH, OVERLAY_HEIGHT)
+        );
     }
 
     #[test]
