@@ -318,17 +318,18 @@ fn reply_error(workspace: &Connection, call: &Message, why: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
+        os::unix::net::UnixStream,
         path::{Path, PathBuf},
         process::{Child, Command, Stdio},
         time::Instant,
     };
 
-    struct Bus {
+    pub(crate) struct Bus {
         child: Child,
-        address: String,
+        pub(crate) address: String,
     }
 
     impl Drop for Bus {
@@ -338,7 +339,7 @@ mod tests {
         }
     }
 
-    fn bus(dir: &Path, name: &str) -> Bus {
+    pub(crate) fn bus(dir: &Path, name: &str) -> Bus {
         let socket = dir.join(name);
         let address = format!("unix:path={}", socket.display());
         let child = Command::new("dbus-daemon")
@@ -348,7 +349,8 @@ mod tests {
             .spawn()
             .expect("dbus-daemon");
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !socket.exists() {
+        // The socket file is there a moment before the daemon listens on it.
+        while UnixStream::connect(&socket).is_err() {
             assert!(Instant::now() < deadline, "dbus-daemon did not listen");
             thread::sleep(Duration::from_millis(10));
         }

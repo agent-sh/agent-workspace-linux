@@ -391,6 +391,8 @@ fn cut(text: impl Iterator<Item = char> + Clone, start: usize, end: usize) -> St
 mod tests {
     use super::super::{STATE_EDITABLE, STATE_ENABLED, STATE_FOCUSED};
     use super::*;
+    use crate::session::host_services::tests::bus;
+    use std::time::Instant;
 
     /// A snapshot of windows, each a title with the id and facts of its elements.
     fn snapshot(windows: &[(&str, &[(&str, Value)])]) -> Snapshot {
@@ -479,6 +481,96 @@ mod tests {
             facts(node("progress bar", "", &shown), None, Some(0.5)),
             Some(json!({"role": "progress bar", "name": "", "value": 0.5}))
         );
+    }
+
+    /// An element that calls itself a text box, with the number of its role.
+    struct TextBox(u32);
+
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl TextBox {
+        fn get_role(&self) -> u32 {
+            self.0
+        }
+        fn get_role_name(&self) -> &str {
+            "text box"
+        }
+        fn get_state(&self) -> Vec<u32> {
+            vec![(1 << STATE_SHOWING) | (1 << STATE_ENABLED) | (1 << STATE_FOCUSABLE)]
+        }
+        fn get_interfaces(&self) -> Vec<&str> {
+            vec!["org.a11y.atspi.Text"]
+        }
+    }
+
+    struct Contents(&'static str);
+
+    #[zbus::interface(name = "org.a11y.atspi.Text")]
+    impl Contents {
+        #[zbus(property)]
+        fn character_count(&self) -> i32 {
+            self.0.len() as i32
+        }
+        fn get_text(&self, _start: i32, _end: i32) -> &str {
+            self.0
+        }
+    }
+
+    // GTK 4.14 calls a Gtk.PasswordEntry a text box.
+    #[test]
+    fn a_password_field_called_a_text_box_never_shows_its_text() {
+        let dir = std::env::temp_dir().join(format!("agent-workspace-role-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("bus dir");
+        let bus = bus(&dir, "bus");
+        const PLAIN: u32 = 61; // ATSPI_ROLE_TEXT
+        let mut app = zbus::blocking::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .method_timeout(CALL_TIMEOUT);
+        for role in [PLAIN, ROLE_PASSWORD_TEXT] {
+            for text in ["old", "new", "more"] {
+                let path = format!("/{role}/{text}");
+                app = app
+                    .serve_at(path.clone(), TextBox(role))
+                    .and_then(|app| app.serve_at(path, Contents(text)))
+                    .unwrap();
+            }
+        }
+        // The app reads itself through the bus.
+        let tree = Tree {
+            connection: app.build().unwrap(),
+            scope: Scope::default(),
+            deadline: Instant::now() + WALK_BUDGET,
+            toolkit: None,
+            roots: Vec::new(),
+        };
+        let field = |role: u32, text: &str| {
+            let name = tree.connection.unique_name().unwrap();
+            let node = tree.node(name, &format!("/{role}/{text}"), 0).unwrap();
+            json!(tree.content(&node, &mut 100).unwrap())
+        };
+        // One field's text changes, and another field appears with some.
+        let changes = |role| {
+            snapshot(&[(
+                "Login",
+                &[("1", field(role, "new")), ("2", field(role, "more"))],
+            )])
+            .changes_since(&snapshot(&[("Login", &[("1", field(role, "old"))])]))
+        };
+        assert_eq!(
+            changes(PLAIN),
+            json!([{
+                "window": "Login",
+                "appeared": [{"role": "text box", "name": "", "states": ["focusable"], "text": "more"}],
+                "changed": [{"role": "text box", "name": "", "text": ["old", "new"]}],
+            }])
+        );
+        assert_eq!(
+            changes(ROLE_PASSWORD_TEXT),
+            json!([{
+                "window": "Login",
+                "appeared": [{"role": "text box", "name": "", "states": ["focusable"]}],
+            }])
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
