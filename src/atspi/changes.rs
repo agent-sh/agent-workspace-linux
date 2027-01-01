@@ -44,13 +44,22 @@ impl Snapshot {
     /// accessible apps gives an empty snapshot.
     pub fn take(status: &WorkspaceStatus) -> Result<Self> {
         let tree = Tree::connect(status, Scope::default())?;
+        let windows = tree.apps()?.into_iter().map(|(bus, path)| {
+            Ok(present(tree.children(&bus, path.as_str()))?.unwrap_or_default())
+        });
+        Self::from_windows(&tree, windows)
+    }
+
+    fn from_windows(tree: &Tree, apps: impl IntoIterator<Item = Result<Vec<Key>>>) -> Result<Self> {
         let mut snapshot = Self::default();
         // GTK 3 lists an open drop-down both in its window and on its own.
         let mut seen = HashSet::new();
         let mut text_left = MAX_READ_TEXT;
-        for (bus, path) in tree.apps()? {
-            let windows = present(tree.children(&bus, path.as_str()))?.unwrap_or_default();
-            for window in windows {
+        for windows in apps {
+            for window in windows? {
+                if seen.contains(&window) {
+                    continue;
+                }
                 let Some(node) = present(tree.node(&window.0, &window.1, 0))? else {
                     continue;
                 };
@@ -113,7 +122,9 @@ impl Snapshot {
                     // Toolkits rebuild list rows; one that says the same as
                     // before is not news.
                     None => match gone.iter().position(|old| {
-                        before.windows[old.window].0 == *key && old.facts == element.facts
+                        before.windows[old.window].0 == *key
+                            && old.repeats_parent == element.repeats_parent
+                            && old.facts == element.facts
                     }) {
                         Some(same) => {
                             gone.swap_remove(same);
@@ -519,7 +530,7 @@ mod tests {
 
     // GTK 4.14 calls a Gtk.PasswordEntry a text box.
     #[test]
-    fn a_password_field_called_a_text_box_never_shows_its_text() {
+    fn duplicate_windows_and_password_text_are_excluded_from_changes() {
         let dir = std::env::temp_dir().join(format!("agent-workspace-role-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("bus dir");
         let bus = bus(&dir, "bus");
@@ -544,6 +555,19 @@ mod tests {
             toolkit: None,
             roots: Vec::new(),
         };
+        // The same accessible may be listed again as a top-level window.
+        let window = (
+            tree.connection.unique_name().unwrap().to_string(),
+            format!("/{PLAIN}/old"),
+        );
+        let single = Snapshot::from_windows(&tree, [Ok(vec![window.clone()])]).unwrap();
+        let twice = Snapshot::from_windows(&tree, [Ok(vec![window.clone(), window])]).unwrap();
+        assert_eq!(
+            twice.changes_since(&Snapshot::default()),
+            single.changes_since(&Snapshot::default())
+        );
+        assert_eq!(twice.changes_since(&single), json!([]));
+        assert_eq!(single.changes_since(&twice), json!([]));
         let field = |role: u32, text: &str| {
             let name = tree.connection.unique_name().unwrap();
             let node = tree.node(name, &format!("/{role}/{text}"), 0).unwrap();
@@ -660,6 +684,16 @@ mod tests {
                 {"window": "Open file", "closed": true},
             ])
         );
+    }
+
+    #[test]
+    fn rebuilt_rows_do_not_match_a_duplicate_button_label() {
+        let label = || json!({"role":"label", "name":"Open"});
+        let mut button = snapshot(&[("Dialog", &[("1", label())])]);
+        button.elements[0].repeats_parent = true;
+        let row = snapshot(&[("Dialog", &[("2", label())])]);
+        assert_eq!(row.changes_since(&button)[0]["appeared"], json!([label()]));
+        assert_eq!(button.changes_since(&row)[0]["gone"], json!([label()]));
     }
 
     #[test]
