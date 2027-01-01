@@ -79,7 +79,10 @@ impl Snapshot {
                     let Some(node) = present(tree.node(&key.0, &key.1, 0))? else {
                         continue;
                     };
-                    if node.child_count > 0 {
+                    let count = node.child_count.as_ref().map_err(|error| {
+                        anyhow!("cannot compare descendants without ChildCount: {error}")
+                    })?;
+                    if *count != 0 {
                         let children = present(tree.children(&key.0, &key.1))?.unwrap_or_default();
                         queue.extend(children.into_iter().map(|key| (key, node.name.clone())));
                     }
@@ -444,7 +447,7 @@ mod tests {
                 role: role.into(),
                 description: String::new(),
                 accessible_id: None,
-                child_count: 0,
+                child_count: Ok(0),
                 states,
                 depth: 1,
             }
@@ -510,6 +513,8 @@ mod tests {
         fn name(&self) -> &str {
             if self.0 == 0 {
                 "Editor"
+            } else if self.0 == 1 {
+                "Child"
             } else {
                 ""
             }
@@ -520,6 +525,15 @@ mod tests {
                 return Err(zbus::fdo::Error::Failed("child count unavailable".into()));
             }
             Ok(0)
+        }
+        fn get_children(
+            &self,
+            #[zbus(connection)] connection: &zbus::Connection,
+        ) -> Vec<(String, zbus::zvariant::OwnedObjectPath)> {
+            vec![(
+                connection.unique_name().unwrap().to_string(),
+                "/child".try_into().unwrap(),
+            )]
         }
         fn get_role(&self) -> u32 {
             self.0
@@ -550,7 +564,7 @@ mod tests {
 
     // GTK 4.14 calls a Gtk.PasswordEntry a text box.
     #[test]
-    fn duplicate_windows_and_password_text_are_excluded_from_changes() {
+    fn snapshot_and_tree_reads_on_a_private_accessibility_bus() {
         let dir = std::env::temp_dir().join(format!("agent-workspace-role-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("bus dir");
         let bus = bus(&dir, "bus");
@@ -567,9 +581,10 @@ mod tests {
                     .unwrap();
             }
         }
+        app = app.serve_at("/child", TextBox(1)).unwrap();
         app = app.serve_at("/broken", TextBox(0)).unwrap();
         // The app reads itself through the bus.
-        let tree = Tree {
+        let mut tree = Tree {
             connection: app.build().unwrap(),
             scope: Scope::default(),
             deadline: Instant::now() + WALK_BUDGET,
@@ -583,6 +598,14 @@ mod tests {
             "/broken".to_string(),
         );
         assert_eq!(tree.frame_name(&broken.0, &broken.1).unwrap(), "Editor");
+        tree.roots.push(broken.clone());
+        let mut names = Vec::new();
+        tree.walk(2, 10, |node| {
+            names.push(node.name.clone());
+            true
+        })
+        .unwrap();
+        assert_eq!(names, ["Editor", "Child"]);
         let result = Snapshot::from_windows(&tree, [Ok(vec![broken])]);
         assert!(
             matches!(result, Err(error) if format!("{error:#}").contains("child count unavailable"))

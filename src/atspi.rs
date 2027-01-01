@@ -210,7 +210,7 @@ struct Node {
     role: String,
     description: String,
     accessible_id: Option<String>,
-    child_count: i32,
+    child_count: Result<i32, Box<zbus::Error>>,
     states: [u32; 2],
     depth: usize,
 }
@@ -445,12 +445,11 @@ impl Tree {
         // GetAll can omit a failed property. Treating a missing ChildCount
         // as zero would report every descendant as gone.
         let child_count = match values.get("ChildCount") {
-            Some(value) => i32::try_from(value.clone())?,
-            None => {
-                let value: OwnedValue = properties.call("Get", &(ACCESSIBLE, "ChildCount"))?;
-                i32::try_from(value)?
-            }
-        };
+            Some(value) => Ok(value.clone()),
+            None => properties.call::<_, _, OwnedValue>("Get", &(ACCESSIBLE, "ChildCount")),
+        }
+        .and_then(|value| i32::try_from(value).map_err(Into::into))
+        .map_err(Box::new);
         let accessible = proxy(&self.connection, bus, path, ACCESSIBLE)?;
         let role: String = accessible.call("GetRoleName", &())?;
         let states: Vec<u32> = accessible.call("GetState", &())?;
@@ -503,7 +502,9 @@ impl Tree {
             if !visit(&node) || visited >= max_nodes {
                 break;
             }
-            if depth < max_depth && node.child_count > 0 {
+            // A control can still be matched and its children enumerated
+            // when the toolkit cannot supply a count.
+            if depth < max_depth && !matches!(node.child_count, Ok(0)) {
                 if let Ok(children) = self.children(&bus, &path) {
                     for (child_bus, child_path) in children {
                         queue.push_back((child_bus, child_path, depth + 1));
@@ -840,7 +841,7 @@ impl Tree {
     pub fn set_focused_text(&self, value: &str) -> Result<SetValue<'_>> {
         let mut focused = None;
         self.walk(DEFAULT_FIND_DEPTH, DEFAULT_FIND_NODES, |node| {
-            if node.has_state(STATE_FOCUSED) && node.child_count == 0
+            if node.has_state(STATE_FOCUSED) && matches!(node.child_count, Ok(0))
                 || node.has_state(STATE_FOCUSED)
                     && self
                         .interfaces(node)
