@@ -179,8 +179,8 @@ fn present<T>(read: Result<T>) -> Result<Option<T>> {
             CALL_TIMEOUT.as_secs()
         );
     }
-    let gone = match error.downcast_ref::<zbus::Error>() {
-        Some(zbus::Error::MethodError(name, _, _)) => [
+    let is_gone = |name: &str| {
+        [
             "org.freedesktop.DBus.Error.UnknownObject",
             // GLib's answer for an object that is no longer there.
             "org.freedesktop.DBus.Error.UnknownMethod",
@@ -191,7 +191,12 @@ fn present<T>(read: Result<T>) -> Result<Option<T>> {
             // The bus sends this when the app quits before it answers.
             "org.freedesktop.DBus.Error.NoReply",
         ]
-        .contains(&name.as_str()),
+        .contains(&name)
+    };
+    let gone = match error.downcast_ref::<zbus::Error>() {
+        Some(zbus::Error::MethodError(name, _, _)) => is_gone(name.as_str()),
+        // Properties.Get converts standard D-Bus errors into typed FDO errors.
+        Some(zbus::Error::FDO(err)) => is_gone(zbus::DBusError::name(err.as_ref()).as_str()),
         _ => false,
     };
     if gone {
@@ -560,6 +565,18 @@ mod tests {
             tree.connection.unique_name().unwrap().to_string(),
             format!("/{PLAIN}/old"),
         );
+        // An accessible can disappear between GetInterfaces and Properties.Get.
+        let missing = proxy(
+            &tree.connection,
+            tree.connection.unique_name().unwrap(),
+            "/gone",
+            "org.a11y.atspi.Text",
+        )
+        .unwrap();
+        assert_eq!(
+            present::<i32>(missing.get_property("CharacterCount").map_err(Into::into)).unwrap(),
+            None
+        );
         let single = Snapshot::from_windows(&tree, [Ok(vec![window.clone()])]).unwrap();
         let twice = Snapshot::from_windows(&tree, [Ok(vec![window.clone(), window])]).unwrap();
         assert_eq!(
@@ -622,6 +639,8 @@ mod tests {
             None
         );
         assert!(failed("org.freedesktop.DBus.Error.Failed").is_err());
+        let denied = zbus::Error::from(zbus::fdo::Error::AccessDenied("private".into()));
+        assert!(present::<()>(Err(denied.into())).is_err());
         let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
         let busy = present::<()>(Err(zbus::Error::from(timeout).into())).unwrap_err();
         assert!(busy.to_string().contains("did not answer"), "{busy}");
