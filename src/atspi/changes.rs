@@ -115,7 +115,9 @@ impl Snapshot {
                     None => match gone.iter().position(|old| {
                         before.windows[old.window].0 == *key && old.facts == element.facts
                     }) {
-                        Some(same) => drop(gone.swap_remove(same)),
+                        Some(same) => {
+                            gone.swap_remove(same);
+                        }
                         None if element.repeats_parent => {}
                         None => appeared.push(shortened(&element.facts)),
                     },
