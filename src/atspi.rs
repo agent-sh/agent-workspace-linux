@@ -423,7 +423,7 @@ impl Tree {
             Ok(values) => values,
             // A busy app would let each of the calls below time out too.
             Err(error) if timed_out(&error) => return Err(error),
-            Err(_) => ["Name", "Description", "ChildCount", "AccessibleId"]
+            Err(_) => ["Name", "Description", "AccessibleId"]
                 .into_iter()
                 .filter_map(|key| {
                     let value = properties
@@ -431,12 +431,20 @@ impl Tree {
                         .map_err(anyhow::Error::from);
                     match value {
                         Ok(value) => Some(Ok((key.to_string(), value))),
-                        // Without its ChildCount an element looks empty.
                         Err(error) if timed_out(&error) => Some(Err(error)),
                         Err(_) => None,
                     }
                 })
                 .collect::<Result<_>>()?,
+        };
+        // GetAll can omit a failed property. Treating a missing ChildCount
+        // as zero would report every descendant as gone.
+        let child_count = match values.get("ChildCount") {
+            Some(value) => i32::try_from(value.clone())?,
+            None => {
+                let value: OwnedValue = properties.call("Get", &(ACCESSIBLE, "ChildCount"))?;
+                i32::try_from(value)?
+            }
         };
         let accessible = proxy(&self.connection, bus, path, ACCESSIBLE)?;
         let role: String = accessible.call("GetRoleName", &())?;
@@ -449,10 +457,7 @@ impl Tree {
             role,
             description: value_string(&values, "Description"),
             accessible_id,
-            child_count: values
-                .get("ChildCount")
-                .and_then(|value| i32::try_from(value.clone()).ok())
-                .unwrap_or(0),
+            child_count,
             states: [
                 states.first().copied().unwrap_or(0),
                 states.get(1).copied().unwrap_or(0),

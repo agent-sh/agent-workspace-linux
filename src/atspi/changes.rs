@@ -506,6 +506,13 @@ mod tests {
 
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
     impl TextBox {
+        #[zbus(property)]
+        fn child_count(&self) -> zbus::fdo::Result<i32> {
+            if self.0 == 0 {
+                return Err(zbus::fdo::Error::Failed("child count unavailable".into()));
+            }
+            Ok(0)
+        }
         fn get_role(&self) -> u32 {
             self.0
         }
@@ -552,6 +559,7 @@ mod tests {
                     .unwrap();
             }
         }
+        app = app.serve_at("/broken", TextBox(0)).unwrap();
         // The app reads itself through the bus.
         let tree = Tree {
             connection: app.build().unwrap(),
@@ -560,6 +568,16 @@ mod tests {
             toolkit: None,
             roots: Vec::new(),
         };
+        // GetAll omits a failed property. A failed retry must not turn a
+        // populated window into a leaf and report its children as gone.
+        let broken = (
+            tree.connection.unique_name().unwrap().to_string(),
+            "/broken".to_string(),
+        );
+        let result = Snapshot::from_windows(&tree, [Ok(vec![broken])]);
+        assert!(
+            matches!(result, Err(error) if format!("{error:#}").contains("child count unavailable"))
+        );
         // The same accessible may be listed again as a top-level window.
         let window = (
             tree.connection.unique_name().unwrap().to_string(),
