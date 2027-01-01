@@ -374,8 +374,8 @@ impl Tree {
             for (bus, path) in &matched {
                 if let Ok(children) = self.children(bus, path) {
                     for (child_bus, child_path) in children {
-                        if let Ok(node) = self.node(&child_bus, &child_path, 0) {
-                            if node.name == title {
+                        if let Ok(name) = self.frame_name(&child_bus, &child_path) {
+                            if name == title {
                                 frames.push((child_bus, child_path));
                             }
                         }
@@ -406,6 +406,11 @@ impl Tree {
             .filter(|(child_bus, path)| child_bus == bus && path.as_str() != "/org/a11y/atspi/null")
             .map(|(child_bus, path)| (child_bus, path.as_str().to_string()))
             .collect())
+    }
+
+    fn frame_name(&self, bus: &str, path: &str) -> Result<String> {
+        // A failed ChildCount read must not widen a window match to the whole app.
+        Ok(proxy(&self.connection, bus, path, ACCESSIBLE)?.get_property("Name")?)
     }
 
     fn node(&self, bus: &str, path: &str, depth: usize) -> Result<Node> {

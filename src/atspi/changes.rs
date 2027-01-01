@@ -507,6 +507,14 @@ mod tests {
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
     impl TextBox {
         #[zbus(property)]
+        fn name(&self) -> &str {
+            if self.0 == 0 {
+                "Editor"
+            } else {
+                ""
+            }
+        }
+        #[zbus(property)]
         fn child_count(&self) -> zbus::fdo::Result<i32> {
             if self.0 == 0 {
                 return Err(zbus::fdo::Error::Failed("child count unavailable".into()));
@@ -574,6 +582,7 @@ mod tests {
             tree.connection.unique_name().unwrap().to_string(),
             "/broken".to_string(),
         );
+        assert_eq!(tree.frame_name(&broken.0, &broken.1).unwrap(), "Editor");
         let result = Snapshot::from_windows(&tree, [Ok(vec![broken])]);
         assert!(
             matches!(result, Err(error) if format!("{error:#}").contains("child count unavailable"))
